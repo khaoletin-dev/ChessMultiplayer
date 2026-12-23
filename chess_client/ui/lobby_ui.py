@@ -20,6 +20,15 @@ VOICE_SAMPLE_RATE = 16000
 MAX_VOICE_NOTE_SECONDS = 30
 
 
+def _widget_exists(widget):
+    if widget is None:
+        return False
+    try:
+        return bool(widget.winfo_exists())
+    except TclError:
+        return False
+
+
 class LobbyWindow(ctk.CTk):
     def __init__(self, username="Người chơi", on_logout=None, on_close=None):
         super().__init__()
@@ -501,6 +510,8 @@ class LobbyWindow(ctk.CTk):
         self.after(0, self._draw_online_users, users_data)
 
     def _draw_online_users(self, users_data):
+        if self._window_destroyed:
+            return
         self.online_users = users_data if isinstance(users_data, list) else []
         for widget in self.online_list.winfo_children():
             widget.destroy()
@@ -554,6 +565,8 @@ class LobbyWindow(ctk.CTk):
             pass
 
     def _handle_social_event(self, message):
+        if self._window_destroyed:
+            return
         action = message.get("action")
         if action == "social_state":
             self.friends = message.get("friends", [])
@@ -636,7 +649,7 @@ class LobbyWindow(ctk.CTk):
             self._handle_lobby_call_event(message)
 
     def start_lobby_call(self, peer_uid, peer_name):
-        if self.lobby_call_window and self.lobby_call_window.winfo_exists():
+        if _widget_exists(self.lobby_call_window):
             self.lobby_call_window.focus()
             return
         if self._pending_lobby_call_id:
@@ -666,10 +679,12 @@ class LobbyWindow(ctk.CTk):
             self.show_server_error(str(exc))
 
     def _handle_lobby_call_event(self, message):
+        if self._window_destroyed:
+            return
         action = message.get("action")
         call_id = message.get("call_id")
         if action == "lobby_call_invite":
-            if self.lobby_call_window and self.lobby_call_window.winfo_exists():
+            if _widget_exists(self.lobby_call_window):
                 self._respond_to_lobby_call(call_id, False)
                 return
             caller = message.get("caller_name", "Bạn bè")
@@ -703,7 +718,7 @@ class LobbyWindow(ctk.CTk):
             if self._pending_lobby_call_id == call_id:
                 self._pending_lobby_call_id = None
             window = self.lobby_call_window
-            if window and window.winfo_exists():
+            if _widget_exists(window):
                 window.close_from_server(message.get("message", "Cuộc gọi đã kết thúc."))
             else:
                 self.chat_status_label.configure(
@@ -711,6 +726,8 @@ class LobbyWindow(ctk.CTk):
                 )
 
     def _open_lobby_call_window(self, message):
+        if self._window_destroyed:
+            return
         call_id = message.get("call_id")
         if (
             not isinstance(call_id, str)
@@ -2112,9 +2129,15 @@ class LobbyCallWindow(ctk.CTkToplevel):
         self.media.stop()
         self.lobby._pending_lobby_call_id = None
         self.lobby.lobby_call_window = None
-        if self.lobby.winfo_exists():
+        if (
+            not self.lobby._window_destroyed
+            and _widget_exists(self.lobby)
+        ):
             self.lobby.chat_status_label.configure(text=message)
-        self.destroy()
+        try:
+            self.destroy()
+        except TclError:
+            pass
 
 
 if __name__ == "__main__":
