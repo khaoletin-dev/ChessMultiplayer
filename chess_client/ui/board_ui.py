@@ -89,8 +89,10 @@ class BoardWindow(ctk.CTk):
         # ==========================================
         self.board_container = ctk.CTkFrame(self, fg_color="transparent")
         self.board_container.pack(side="left", padx=30, pady=30, fill="both", expand=True)
-        self.board_container.grid_rowconfigure(0, weight=1)
-        self.board_container.grid_columnconfigure(1, weight=1)
+        self.board_container.grid_rowconfigure(0, weight=0)
+        self.board_container.grid_rowconfigure(1, weight=0, minsize=28)
+        self.board_container.grid_columnconfigure(0, weight=0, minsize=28)
+        self.board_container.grid_columnconfigure(1, weight=0)
         self.board_shadow = ctk.CTkFrame(
             self.board_container,
             width=self.board_size,
@@ -239,41 +241,60 @@ class BoardWindow(ctk.CTk):
         self.chat_input.bind("<Return>", self._send_chat_on_enter)
         
         self.chat_actions = ctk.CTkFrame(self.panel_frame, fg_color="transparent")
-        self.chat_actions.pack(fill="x", padx=15, pady=(0, 15))
+        self.chat_actions.pack(fill="x", padx=15, pady=(0, 10))
         chat_action_row = ctk.CTkFrame(self.chat_actions, fg_color="transparent")
         chat_action_row.pack(fill="x")
         self.emoji_btn = ctk.CTkButton(
-            chat_action_row, text="😊", width=40, command=self.open_emoji_picker
+            chat_action_row,
+            text="😊",
+            width=42,
+            height=36,
+            command=self.open_emoji_picker
         )
-        self.emoji_btn.pack(side="left", padx=(0, 5))
         self.record_btn = ctk.CTkButton(
             chat_action_row,
-            text="🎙 Ghi âm",
-            width=88,
+            text="🎙",
+            width=42,
+            height=36,
             command=self.start_audio_recording
         )
-        self.record_btn.pack(side="left", padx=5)
         self.stop_record_btn = ctk.CTkButton(
             chat_action_row,
-            text="■ Gửi audio",
-            width=88,
+            text="⏹",
+            width=42,
+            height=36,
             fg_color="#C62828",
             hover_color="#B71C1C",
             command=self.stop_and_send_recording,
             state="disabled"
         )
-        self.stop_record_btn.pack(side="left", padx=5)
-        self.send_btn = ctk.CTkButton(
-            chat_action_row, text="Gửi", width=48, command=self.send_chat
-        )
-        self.send_btn.pack(side="right", padx=(5, 0))
         self.attach_file_btn = ctk.CTkButton(
-            self.chat_actions,
-            text="📎 Gửi tệp (ảnh, video, PDF, Word)",
-            height=34,
+            chat_action_row,
+            text="📎",
+            width=42,
+            height=36,
             command=self.choose_chat_file
         )
-        self.attach_file_btn.pack(fill="x", pady=(6, 0))
+        self.send_btn = ctk.CTkButton(
+            chat_action_row,
+            text="➤",
+            width=42,
+            height=36,
+            command=self.send_chat
+        )
+        for index, button in enumerate((
+            self.emoji_btn,
+            self.record_btn,
+            self.stop_record_btn,
+            self.attach_file_btn,
+            self.send_btn
+        )):
+            button.pack(
+                side="left",
+                fill="x",
+                expand=True,
+                padx=(0, 6 if index < 4 else 0)
+            )
         self.chat_status_label = ctk.CTkLabel(
             self.panel_frame,
             text="",
@@ -1131,16 +1152,31 @@ class BoardWindow(ctk.CTk):
             self.turn_label.configure(text="Chờ đủ người chơi")
     def draw_board(self):
         """Vẽ bàn cờ tương phản cao, có tọa độ hàng và cột."""
-        self.board_container.grid_columnconfigure(0, weight=0, minsize=28)
-        self.board_container.grid_rowconfigure(1, weight=0, minsize=28)
+        file_label_frame = ctk.CTkFrame(
+            self.board_container,
+            fg_color="transparent",
+            height=28
+        )
+        file_label_frame.grid(
+            row=1,
+            column=1,
+            sticky="ew",
+            padx=(4, 0)
+        )
+        file_label_frame.grid_rowconfigure(0, weight=1)
         for index, file_name in enumerate("abcdefgh"):
+            file_label_frame.grid_columnconfigure(
+                index,
+                weight=1,
+                uniform="file_labels"
+            )
             label = ctk.CTkLabel(
-                self.board_container,
+                file_label_frame,
                 text=file_name,
                 font=("Roboto", 14, "bold"),
                 text_color="#C8D4E5"
             )
-            label.grid(row=1, column=index + 1, sticky="nsew")
+            label.grid(row=0, column=index, sticky="nsew")
 
         for row in range(8):
             rank_label = ctk.CTkLabel(
@@ -1507,7 +1543,7 @@ class BoardWindow(ctk.CTk):
             return
 
         self._record_started_at = time.monotonic()
-        self.record_btn.configure(state="disabled", text="Đang ghi...")
+        self.record_btn.configure(state="disabled", text="🔴")
         self.stop_record_btn.configure(state="normal")
         self._check_recording_limit()
 
@@ -1567,7 +1603,7 @@ class BoardWindow(ctk.CTk):
     def _set_recording_controls(self, recording):
         self.record_btn.configure(
             state="disabled" if recording else "normal",
-            text="Đang ghi..." if recording else "🎙 Ghi âm"
+            text="🔴" if recording else "🎙"
         )
         self.stop_record_btn.configure(state="normal" if recording else "disabled")
 
