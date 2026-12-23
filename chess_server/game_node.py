@@ -34,7 +34,6 @@ INTERNAL_SERVER_TOKEN = os.getenv("CHESS_INTERNAL_SERVER_TOKEN", "")
 MY_IP = '0.0.0.0'
 MY_TCP_PORT = int(os.getenv("GAME_TCP_PORT", "8001"))
 MY_UDP_PORT = int(os.getenv("GAME_UDP_PORT", "8002"))
-VOICE_PACKET_PREFIX = b"CV1"
 CALL_AUDIO_PACKET_PREFIX = b"CV2"
 CALL_VIDEO_PACKET_PREFIX = b"CV3"
 MAX_VOICE_PACKET_BYTES = 1200
@@ -50,6 +49,8 @@ active_rooms = {}
 active_rooms_lock = threading.RLock()
 voice_clients = {}
 voice_addresses = {}
+active_lobby_calls = {}
+used_lobby_call_ids = {}
 voice_clients_lock = threading.Lock()
 client_send_locks = weakref.WeakKeyDictionary()
 client_send_locks_lock = threading.Lock()
@@ -64,6 +65,157 @@ def send_json_message(client_socket, message):
             client_send_locks[client_socket] = send_lock
     with send_lock:
         client_socket.sendall(payload)
+
+
+def _verify_master_control_request(request):
+    timestamp = request.get("timestamp")
+    signature = request.get("signature")
+    if (
+        not INTERNAL_SERVER_TOKEN
+        or not isinstance(timestamp, int)
+        or isinstance(timestamp, bool)
+        or abs(time.time() - timestamp) > 60
+        or not isinstance(signature, str)
+    ):
+        return False
+    payload = {
+        key: value
+        for key, value in request.items()
+        if key not in ("timestamp", "signature")
+    }
+    payload_json = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":")
+    )
+    expected = hmac.new(
+        INTERNAL_SERVER_TOKEN.encode("utf-8"),
+        f"{timestamp}.{payload_json}".encode("utf-8"),
+        hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(signature, expected)
+
+
+def _handle_master_lobby_call_control(client_socket, request):
+    if not _verify_master_control_request(request):
+        send_json_message(client_socket, {
+            "status": "error",
+            "message": "Yêu cầu điều khiển nội bộ không hợp lệ."
+        })
+        return
+    action = request.get("action")
+    call_id = request.get("call_id")
+    if not isinstance(call_id, str) or not 1 <= len(call_id) <= 64:
+        send_json_message(client_socket, {
+            "status": "error",
+            "message": "Mã cuộc gọi không hợp lệ."
+        })
+        return
+
+    if action == "register_lobby_call":
+        participants = request.get("participants")
+        if not isinstance(participants, list) or len(participants) != 2:
+            send_json_message(client_socket, {
+                "status": "error",
+                "message": "Danh sách người gọi không hợp lệ."
+            })
+            return
+        entries = {}
+        tokens = set()
+        for participant in participants:
+            if not isinstance(participant, dict):
+                send_json_message(client_socket, {
+                    "status": "error",
+                    "message": "Thông tin người gọi không hợp lệ."
+                })
+                return
+            uid = participant.get("uid")
+            peer_uid = participant.get("peer_uid")
+            token = participant.get("token")
+            if (
+                not isinstance(uid, str)
+                or not uid
+                or len(uid) > 256
+                or not isinstance(peer_uid, str)
+                or not peer_uid
+                or uid == peer_uid
+                or len(peer_uid) > 256
+                or not isinstance(token, str)
+                or not 16 <= len(token) <= 128
+                or token in tokens
+            ):
+                send_json_message(client_socket, {
+                    "status": "error",
+                    "message": "Thông tin người gọi không hợp lệ."
+                })
+                return
+            tokens.add(token)
+            entries[uid] = {
+                "kind": "lobby",
+                "call_id": call_id,
+                "uid": uid,
+                "peer_uid": peer_uid,
+                "address": None
+            }
+        if (
+            len(entries) != 2
+            or any(
+                entries[uid]["peer_uid"] not in entries
+                or entries[entries[uid]["peer_uid"]]["peer_uid"] != uid
+                for uid in entries
+            )
+        ):
+            send_json_message(client_socket, {
+                "status": "error",
+                "message": "Thành viên cuộc gọi không tạo thành một cặp hợp lệ."
+            })
+            return
+        token_by_uid = {
+            participant["uid"]: participant["token"]
+            for participant in participants
+        }
+        with voice_clients_lock:
+            now = time.time()
+            expired_call_ids = [
+                used_id
+                for used_id, used_at in used_lobby_call_ids.items()
+                if now - used_at > 120
+            ]
+            for used_id in expired_call_ids:
+                used_lobby_call_ids.pop(used_id, None)
+            if (
+                call_id in active_lobby_calls
+                or call_id in used_lobby_call_ids
+                or any(token in voice_clients for token in tokens)
+            ):
+                send_json_message(client_socket, {
+                    "status": "error",
+                    "message": "Mã cuộc gọi hoặc token đã được sử dụng."
+                })
+                return
+            active_lobby_calls[call_id] = token_by_uid
+            used_lobby_call_ids[call_id] = now
+            for participant in participants:
+                token = participant["token"]
+                voice_clients[token] = entries[participant["uid"]]
+        send_json_message(client_socket, {"status": "success"})
+        return
+
+    if action == "end_lobby_call":
+        with voice_clients_lock:
+            tokens = active_lobby_calls.pop(call_id, None)
+            if tokens:
+                for token in tokens.values():
+                    voice_client = voice_clients.pop(token, None)
+                    if voice_client and voice_client["address"]:
+                        voice_addresses.pop(voice_client["address"], None)
+        send_json_message(client_socket, {"status": "success"})
+        return
+
+    send_json_message(client_socket, {
+        "status": "error",
+        "message": "Hành động điều khiển nội bộ không được hỗ trợ."
+    })
 
 
 def notify_master_room_event(action, room_id, uid=None):
@@ -252,10 +404,9 @@ def _validate_game_attachment(uid, attachment):
 # CLASS QUẢN LÝ PHÒNG GAME
 # ==========================================
 class GameRoom:
-    def __init__(self, room_id, mode):
+    def __init__(self, room_id):
         self.room_id = room_id
-        self.mode = mode
-        self.capacity = 4 if mode == "2vs2" else 2
+        self.capacity = 2
         self.players = {}
         self.participants = {}
         self.moves = []
@@ -272,7 +423,7 @@ class GameRoom:
             {
                 "seat": player["seat"],
                 "username": player["username"],
-                "team": player["team"]
+                "color": player["color"]
             }
             for player in sorted(self.players.values(), key=lambda item: item["seat"])
         ]
@@ -306,15 +457,15 @@ class GameRoom:
         record = {
             "match_id": self.match_id,
             "room_id": self.room_id,
-            "mode": self.mode,
+            "mode": "1vs1",
             "result": result,
             "reason": reason,
             "players": [
                 {
                     "uid": player["uid"],
                     "username": player["username"],
-                    "team": player["team"],
-                    "is_leader": player["is_leader"]
+                    "team": player["color"],
+                    "is_leader": True
                 }
                 for player in self.participants.values()
             ],
@@ -438,8 +589,7 @@ class GameRoom:
             "seat": seat,
             "username": username,
             "uid": uid,
-            "team": "white" if seat < self.capacity // 2 else "black",
-            "is_leader": self.mode != "2vs2" or seat in (0, 2),
+            "color": "white" if seat == 0 else "black",
             "voice_token": voice_token,
             "camera_enabled": False
         }
@@ -451,7 +601,7 @@ class GameRoom:
         print(f"[Room {self.room_id}] {username} đã vào chỗ {seat + 1}.")
         self.broadcast({
             "action": "room_state",
-            "mode": self.mode,
+            "mode": "1vs1",
             "status": self.status,
             "players": len(self.players),
             "capacity": self.capacity,
@@ -466,7 +616,7 @@ class GameRoom:
             self.broadcast({
                 "action": "game_start",
                 "message": "Đủ người chơi. Trận đấu bắt đầu!",
-                "mode": self.mode,
+                "mode": "1vs1",
                 "players": len(self.players),
                 "capacity": self.capacity,
                 "roster": self.public_roster(),
@@ -704,11 +854,9 @@ class GameRoom:
         if self.status != "playing":
             return {"status": "error", "message": "Ván cờ chưa bắt đầu hoặc đã kết thúc."}
 
-        current_team = "white" if self.board.turn else "black"
-        if player["team"] != current_team:
-            return {"status": "invalid", "message": "Chưa đến lượt của đội bạn."}
-        if self.mode == "2vs2" and not player["is_leader"]:
-            return {"status": "invalid", "message": "Chỉ trưởng nhóm được quyết định nước đi."}
+        current_color = "white" if self.board.turn else "black"
+        if player["color"] != current_color:
+            return {"status": "invalid", "message": "Chưa đến lượt của bạn."}
         if not isinstance(move_uci, str):
             return {"status": "error", "message": "Cú pháp nước đi bị lỗi!"}
 
@@ -752,8 +900,8 @@ class GameRoom:
             return {"status": "error", "message": "Bạn không thuộc phòng này."}
         if self.status != "playing":
             return {"status": "error", "message": "Không có ván cờ đang diễn ra."}
-        current_team = "white" if self.board.turn else "black"
-        if player["team"] != current_team:
+        current_color = "white" if self.board.turn else "black"
+        if player["color"] != current_color:
             return {
                 "status": "invalid",
                 "message": "Chỉ bên đang tới lượt mới có thể tuyên bố hòa."
@@ -778,10 +926,10 @@ class GameRoom:
         if self.status != "playing":
             return {"status": "error", "message": "Không có ván cờ đang diễn ra."}
 
-        winner = "Đen" if player["team"] == "white" else "Trắng"
-        resigning_team = "Trắng" if player["team"] == "white" else "Đen"
-        result = "0-1" if player["team"] == "white" else "1-0"
-        self._finish_game(result, f"Đội {resigning_team} đầu hàng. Đội {winner} thắng!")
+        winner = "Đen" if player["color"] == "white" else "Trắng"
+        resigning_color = "Trắng" if player["color"] == "white" else "Đen"
+        result = "0-1" if player["color"] == "white" else "1-0"
+        self._finish_game(result, f"Bên {resigning_color} đầu hàng. Bên {winner} thắng!")
 
     def broadcast(self, message):
         for player in self.players.values():
@@ -800,13 +948,13 @@ class GameRoom:
 
         player = self.players.pop(seat)
         if self.status == "playing":
-            losing_team = player["team"]
-            winner_team = "black" if losing_team == "white" else "white"
-            winner = "Đen" if winner_team == "black" else "Trắng"
-            result = "0-1" if losing_team == "white" else "1-0"
+            losing_color = player["color"]
+            winner_color = "black" if losing_color == "white" else "white"
+            winner = "Đen" if winner_color == "black" else "Trắng"
+            result = "0-1" if losing_color == "white" else "1-0"
             self._finish_game(
                 result,
-                f"{player['username']} đã thoát trận. Đội {winner} thắng do đối thủ rời trận."
+                f"{player['username']} đã thoát trận. Bên {winner} thắng do đối thủ rời trận."
             )
         else:
             self.broadcast({
@@ -815,7 +963,7 @@ class GameRoom:
             })
             self.broadcast({
                 "action": "room_state",
-                "mode": self.mode,
+                "mode": "1vs1",
                 "status": self.status,
                 "players": len(self.players),
                 "capacity": self.capacity,
@@ -836,13 +984,22 @@ def handle_client(client_socket, addr):
         request, buffered_data = receive_json_message(client_socket, buffered_data)
         if request is None:
             return
+        if (
+            isinstance(request, dict)
+            and request.get("action") in (
+                "register_lobby_call",
+                "end_lobby_call"
+            )
+        ):
+            _handle_master_lobby_call_control(client_socket, request)
+            return
         
         if (
             not isinstance(request, dict)
             or request.get("action") != "join_game"
             or not isinstance(request.get("token"), str)
             or not request["token"]
-            or request.get("mode") not in ("1vs1", "2vs2")
+            or request.get("mode") != "1vs1"
             or not isinstance(request.get("seat"), int)
             or isinstance(request.get("seat"), bool)
             or not isinstance(request.get("username"), str)
@@ -881,7 +1038,7 @@ def handle_client(client_socket, addr):
         with active_rooms_lock:
             current_room = active_rooms.get(token)
             if current_room is None:
-                current_room = GameRoom(token, mode)
+                current_room = GameRoom(token)
                 active_rooms[token] = current_room
 
             with current_room.lock:
@@ -896,7 +1053,7 @@ def handle_client(client_socket, addr):
                     if not current_room.players:
                         active_rooms.pop(token, None)
                     return
-                if current_room.mode != mode or not current_room.can_add_player(seat):
+                if not current_room.can_add_player(seat):
                     send_json_message(client_socket, {
                         "status": "error",
                         "message": "Phòng đã đủ người hoặc chỗ ngồi không hợp lệ."
@@ -906,20 +1063,18 @@ def handle_client(client_socket, addr):
                     current_room = None
                     return
 
-                team = "white" if seat < current_room.capacity // 2 else "black"
-                is_leader = mode != "2vs2" or seat in (0, 2)
+                color = "white" if seat == 0 else "black"
                 roster = current_room.public_roster() + [{
                     "seat": seat,
                     "username": username,
-                    "team": team
+                    "color": color
                 }]
                 send_json_message(client_socket, {
                     "status": "success",
                     "message": f"Đã kết nối vào phòng {token}",
                     "mode": mode,
                     "seat": seat,
-                    "team": team,
-                    "is_leader": is_leader,
+                    "color": color,
                     "players": len(current_room.players) + 1,
                     "capacity": current_room.capacity,
                     "roster": sorted(roster, key=lambda player: player["seat"]),
@@ -939,8 +1094,8 @@ def handle_client(client_socket, addr):
         if voice_token:
             with voice_clients_lock:
                 voice_clients[voice_token] = {
+                    "kind": "game",
                     "room": current_room,
-                    "team": team,
                     "seat": seat,
                     "address": None
                 }
@@ -1083,28 +1238,22 @@ def handle_client(client_socket, addr):
         client_socket.close()
 
 
-def handle_voice_datagram(udp_socket, data, addr):
+def handle_media_datagram(udp_socket, data, addr):
     if data.startswith((
-        VOICE_PACKET_PREFIX,
         CALL_AUDIO_PACKET_PREFIX,
         CALL_VIDEO_PACKET_PREFIX
     )):
-        if len(data) <= len(VOICE_PACKET_PREFIX) or len(data) > MAX_VOICE_PACKET_BYTES:
+        if len(data) <= len(CALL_AUDIO_PACKET_PREFIX) or len(data) > MAX_VOICE_PACKET_BYTES:
             return
         prefix = next(
             packet_prefix
             for packet_prefix in (
-                VOICE_PACKET_PREFIX,
                 CALL_AUDIO_PACKET_PREFIX,
                 CALL_VIDEO_PACKET_PREFIX
             )
             if data.startswith(packet_prefix)
         )
         if prefix == CALL_AUDIO_PACKET_PREFIX:
-            audio_data = data[len(prefix):]
-            if not audio_data or len(audio_data) % 2:
-                return
-        elif prefix == VOICE_PACKET_PREFIX:
             audio_data = data[len(prefix):]
             if not audio_data or len(audio_data) % 2:
                 return
@@ -1126,28 +1275,45 @@ def handle_voice_datagram(udp_socket, data, addr):
             sender = voice_clients.get(token)
             if not sender:
                 return
-            room = sender["room"]
-            team = sender["team"]
-            sender_seat = sender["seat"]
+            if sender.get("kind") == "lobby":
+                call_id = sender["call_id"]
+                tokens_by_uid = active_lobby_calls.get(call_id, {})
+                peer_token = tokens_by_uid.get(sender["peer_uid"])
+                peer = voice_clients.get(peer_token)
+                if (
+                    not peer
+                    or peer.get("kind") != "lobby"
+                    or peer.get("call_id") != call_id
+                    or peer.get("peer_uid") != sender["uid"]
+                    or not peer.get("address")
+                ):
+                    return
+                destinations = [peer["address"]]
+                sender_room = None
+                sender_seat = None
+            else:
+                sender_room = sender["room"]
+                sender_seat = sender["seat"]
+                destinations = None
+        if destinations is not None:
+            for destination in destinations:
+                try:
+                    udp_socket.sendto(data, destination)
+                except OSError as exc:
+                    print(f"[!] Không thể chuyển tiếp media cuộc gọi: {exc}")
+            return
+        room = sender_room
         with room.lock:
             if room.status != "playing":
                 return
-            if prefix == VOICE_PACKET_PREFIX:
-                destination_tokens = [
-                    player["voice_token"]
-                    for player in room.players.values()
-                    if player["team"] == team
-                    and player["seat"] != sender_seat
-                ]
-            else:
-                player = room.players.get(sender_seat)
-                call_id = player.get("active_call_id") if player else None
-                call_seats = room.active_calls.get(call_id)
-                if not call_seats or sender_seat not in call_seats:
-                    return
-                peer_seat = next(seat for seat in call_seats if seat != sender_seat)
-                peer = room.players.get(peer_seat)
-                destination_tokens = [peer["voice_token"]] if peer else []
+            player = room.players.get(sender_seat)
+            call_id = player.get("active_call_id") if player else None
+            call_seats = room.active_calls.get(call_id)
+            if not call_seats or sender_seat not in call_seats:
+                return
+            peer_seat = next(seat for seat in call_seats if seat != sender_seat)
+            peer = room.players.get(peer_seat)
+            destination_tokens = [peer["voice_token"]] if peer else []
         with voice_clients_lock:
             destinations = [
                 voice_clients[peer_token]["address"]
@@ -1193,12 +1359,12 @@ def handle_voice_datagram(udp_socket, data, addr):
         print(f"[!] Không thể xác nhận đăng ký voice UDP: {exc}")
 
 
-def serve_udp_voice(udp_socket):
-    print(f"[*] Game Node đang nhận voice UDP tại cổng {MY_UDP_PORT}.")
+def serve_udp_media(udp_socket):
+    print(f"[*] Game Node đang nhận media UDP tại cổng {MY_UDP_PORT}.")
     while True:
         try:
             data, addr = udp_socket.recvfrom(MAX_VOICE_PACKET_BYTES + 1)
-            handle_voice_datagram(udp_socket, data, addr)
+            handle_media_datagram(udp_socket, data, addr)
         except OSError as exc:
             print(f"[!] Lỗi socket voice UDP: {exc}")
             break
@@ -1216,6 +1382,7 @@ def send_heartbeat():
         heartbeat_data = {
             "action": "heartbeat",
             "game_port": MY_TCP_PORT,
+            "udp_port": MY_UDP_PORT,
             "active_rooms": len(active_rooms) # Báo cáo số phòng thực tế đang chạy
         }
         try:
@@ -1231,11 +1398,11 @@ if __name__ == "__main__":
     # Chạy luồng báo cáo nhịp tim
     threading.Thread(target=send_heartbeat, daemon=True).start()
 
-    udp_voice_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    udp_voice_socket.bind((MY_IP, MY_UDP_PORT))
+    udp_media_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_media_socket.bind((MY_IP, MY_UDP_PORT))
     threading.Thread(
-        target=serve_udp_voice,
-        args=(udp_voice_socket,),
+        target=serve_udp_media,
+        args=(udp_media_socket,),
         daemon=True
     ).start()
     

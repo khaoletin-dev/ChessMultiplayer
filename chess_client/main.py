@@ -78,11 +78,13 @@ class ChessApp:
         self.tcp_client.on_lobby_chat_history = lobby_window.update_lobby_chat_history
         self.tcp_client.on_match_chat_history = lobby_window.display_match_chat_history
         self.tcp_client.on_shared_match_record = lobby_window.display_shared_match_record
+        self.tcp_client.on_social_event = lobby_window.handle_social_event
         self.tcp_client.on_server_error = lobby_window.show_server_error
         self.tcp_client.on_join_game_success = self.handle_join_game
         try:
             self.tcp_client.get_match_history()
             self.tcp_client.get_lobby_chat_history()
+            self.tcp_client.get_social_state()
         except (ConnectionError, OSError) as exc:
             lobby_window.show_server_error(str(exc))
         lobby_window.mainloop()

@@ -8,7 +8,6 @@ import wave
 
 import customtkinter as ctk
 from tkinter import TclError, filedialog, messagebox
-from network.udp_voice import UDPVoiceClient
 from network.udp_call import UDPCallClient
 from network.cloudinary_upload import (
     CLOUDINARY_CLOUD_NAME,
@@ -42,18 +41,10 @@ class BoardWindow(ctk.CTk):
         self.tcp_client = tcp_client
         self.username = username
         self.player_info = player_info or {}
-        self.mode = self.player_info.get("mode", "1vs1")
-        self.is_leader = self.player_info.get("is_leader", True)
-        self.team = self.player_info.get("team", "white")
-        self._game_started = (
-            self.player_info.get("players", 0)
-            >= self.player_info.get("capacity", 2 if self.mode == "1vs1" else 4)
-        )
+        self.color = self.player_info.get("color", "white")
+        self._game_started = self.player_info.get("players", 0) >= 2
         self._game_over = False
         self._turn = self.player_info.get("turn", "white")
-        self._voice_client = None
-        self._voice_connecting = False
-        self._voice_cancel_for_call = False
         self._closing = False
         self._returning_to_lobby = False
         self._file_upload_in_progress = False
@@ -62,7 +53,6 @@ class BoardWindow(ctk.CTk):
         self._call_window = None
         self._call_peer_name = None
         self._active_call_id = None
-        self._pending_call = None
         self._video_images = {}
         self._video_frame_queue = queue.Queue(maxsize=6)
         self._microphone_enabled = False
@@ -163,32 +153,9 @@ class BoardWindow(ctk.CTk):
         )
         self.turn_label.pack(pady=(0, 10))
 
-        if self.mode == "2vs2":
-            team_name = "Trắng" if self.player_info.get("team") == "white" else "Đen"
-            role_name = "Trưởng nhóm" if self.is_leader else "Thành viên"
-            if not self._game_started:
-                self.status_label.configure(
-                    text=(
-                        f"Đang chờ người chơi: "
-                        f"{self.player_info.get('players', 1)}/"
-                        f"{self.player_info.get('capacity', 4)}"
-                    )
-                )
-            self.team_label = ctk.CTkLabel(
-                self.panel_frame,
-                text=f"Đội {team_name} · {role_name}",
-                text_color=("#247A3B", "#8FD19E"),
-                font=("Roboto", 13, "bold")
-            )
-            self.team_label.pack(pady=(0, 8))
-
         self.legend_label = ctk.CTkLabel(
             self.panel_frame,
-            text=(
-                "Chỉ trưởng nhóm chốt nước đi"
-                if self.mode == "2vs2" and not self.is_leader
-                else "Chọn quân rồi chọn ô muốn đi"
-            ),
+            text="Chọn quân rồi chọn ô muốn đi",
             text_color=("gray35", "gray75"),
             font=("Roboto", 13)
         )
@@ -320,14 +287,6 @@ class BoardWindow(ctk.CTk):
             state="normal" if self._game_started else "disabled"
         )
         self.call_btn.pack(fill="x", padx=15, pady=(0, 10))
-        if self.mode == "2vs2":
-            self.voice_btn = ctk.CTkButton(
-                self.panel_frame,
-                text="🎙 Bật voice đồng đội",
-                command=self.toggle_team_voice,
-                state="normal" if self._game_started else "disabled"
-            )
-            self.voice_btn.pack(fill="x", padx=15, pady=(0, 12))
         if self.tcp_client:
             self.tcp_client.on_chat_received = self.display_chat
             self.tcp_client.on_audio_received = self.display_audio
@@ -358,7 +317,6 @@ class BoardWindow(ctk.CTk):
         )
         self._game_over = message.get("status") == "game_over"
         players = message.get("players", 0)
-        capacity = message.get("capacity", 4)
         roster = message.get("roster")
         if isinstance(roster, list):
             self._roster = roster
@@ -366,76 +324,15 @@ class BoardWindow(ctk.CTk):
             self._set_board_from_fen(message["fen"])
         if self._game_started:
             self.status_label.configure(text="Trận đấu đang diễn ra")
-            self.legend_label.configure(
-                text=(
-                    "Chọn quân rồi chọn ô muốn đi"
-                    if self.mode != "2vs2" or self.is_leader
-                    else "Trao đổi với đồng đội · Trưởng nhóm chốt nước đi"
-                )
-            )
+            self.legend_label.configure(text="Chọn quân rồi chọn ô muốn đi")
         else:
-            self.status_label.configure(
-                text=f"Đang chờ người chơi: {players}/{capacity}"
-            )
+            self.status_label.configure(text=f"Đang chờ đối thủ: {players}/2")
             self.legend_label.configure(text="Chờ đủ người chơi để bắt đầu")
-        if self.mode == "2vs2":
-            if self._game_started:
-                can_use_team_voice = not self._game_over and not (
-                    self._call_client or self._pending_call
-                )
-                self.voice_btn.configure(
-                    state="normal" if can_use_team_voice else "disabled",
-                    text=(
-                        "🎙 Bật voice đồng đội"
-                        if can_use_team_voice
-                        else "🎙 Voice đội tắt trong cuộc gọi"
-                    )
-                )
-            else:
-                self.voice_btn.configure(state="disabled")
-                if self._voice_client:
-                    self._voice_client.stop()
-                    self._voice_client = None
-                    self.voice_btn.configure(text="🎙 Bật voice đồng đội")
         self.call_btn.configure(
             state="normal" if self._game_started and not self._game_over
             else "disabled"
         )
         self._update_game_controls()
-
-    def toggle_team_voice(self):
-        if (
-            self._voice_connecting
-            or self._call_client
-            or self._pending_call
-        ):
-            return
-        if self._voice_client:
-            self._voice_client.stop()
-            self._voice_client = None
-            self.voice_btn.configure(text="🎙 Bật voice đồng đội")
-            return
-
-        voice_token = self.player_info.get("voice_token")
-        voice_host = self.player_info.get("node_ip")
-        voice_port = self.player_info.get("voice_port")
-        if not voice_token or not voice_host or not voice_port:
-            self.show_chat_error("Thông tin kết nối voice UDP không đầy đủ.")
-            return
-
-        voice_client = UDPVoiceClient(
-            voice_host,
-            voice_port,
-            voice_token,
-            on_error=self._show_voice_error
-        )
-        self._voice_connecting = True
-        self.voice_btn.configure(state="disabled", text="Đang kết nối voice...")
-        threading.Thread(
-            target=self._start_voice_worker,
-            args=(voice_client,),
-            daemon=True
-        ).start()
 
     def open_call_targets(self):
         if not self._game_started or self._game_over:
@@ -470,10 +367,10 @@ class BoardWindow(ctk.CTk):
             wraplength=270
         ).pack(padx=16, pady=(0, 10))
         for player in targets:
-            team_name = "Trắng" if player.get("team") == "white" else "Đen"
+            color_name = "Trắng" if player.get("color") == "white" else "Đen"
             ctk.CTkButton(
                 picker,
-                text=f"{player.get('username', 'Người chơi')} · {team_name}",
+                text=f"{player.get('username', 'Người chơi')} · {color_name}",
                 command=lambda selected=player: (
                     picker.destroy(),
                     self._invite_call_target(selected)
@@ -589,15 +486,6 @@ class BoardWindow(ctk.CTk):
             if self.tcp_client and self.tcp_client.is_connected:
                 self.tcp_client.send_message({"type": "call_end"})
             return
-        if self._voice_connecting:
-            self._pending_call = (peer, call_id)
-            self._voice_cancel_for_call = True
-            if self.mode == "2vs2":
-                self.voice_btn.configure(
-                    state="disabled",
-                    text="Đang chuyển sang cuộc gọi..."
-                )
-            return
         self._start_call_media(peer, call_id)
 
     def _start_call_media(self, peer, call_id):
@@ -610,14 +498,6 @@ class BoardWindow(ctk.CTk):
             return
         if self._call_client:
             return
-        if self._voice_client:
-            self._voice_client.stop()
-            self._voice_client = None
-        if self.mode == "2vs2":
-            self.voice_btn.configure(
-                state="disabled",
-                text="🎙 Voice đội tắt trong cuộc gọi"
-            )
         self._active_call_id = call_id
         self._call_peer_name = peer.get("username", "Người chơi")
         self._show_call_window()
@@ -906,10 +786,6 @@ class BoardWindow(ctk.CTk):
         self.show_chat_error(message)
 
     def _finish_call_window(self, message, notify_server):
-        if self._pending_call:
-            self._pending_call = None
-            if self._voice_connecting:
-                self._voice_cancel_for_call = True
         if notify_server and self.tcp_client and self.tcp_client.is_connected:
             try:
                 self.tcp_client.send_message({"type": "call_end"})
@@ -934,55 +810,6 @@ class BoardWindow(ctk.CTk):
         self.chat_status_label.configure(text=message)
         self._pending_invite_id = None
         self._active_call_id = None
-        if self.mode == "2vs2" and not self._voice_connecting:
-            self.voice_btn.configure(
-                state="normal" if self._game_started and not self._game_over else "disabled",
-                text="🎙 Bật voice đồng đội"
-            )
-
-    def _start_voice_worker(self, voice_client):
-        try:
-            voice_client.start()
-        except Exception as exc:
-            voice_client.stop()
-            try:
-                self.after(0, self._finish_voice_start, voice_client, str(exc))
-            except TclError:
-                pass
-            return
-        try:
-            self.after(0, self._finish_voice_start, voice_client, None)
-        except TclError:
-            voice_client.stop()
-
-    def _finish_voice_start(self, voice_client, error):
-        self._voice_connecting = False
-        pending_call = self._pending_call
-        cancel_for_call = self._voice_cancel_for_call
-        self._voice_cancel_for_call = False
-        if self._closing or self._game_over or error or cancel_for_call:
-            voice_client.stop()
-            self.voice_btn.configure(
-                state="normal" if self._game_started and not self._game_over else "disabled",
-                text="🎙 Bật voice đồng đội"
-            )
-            if pending_call and not self._closing and not self._game_over:
-                self._pending_call = None
-                self._start_call_media(*pending_call)
-            elif error and not self._closing and not self._game_over:
-                self.show_chat_error(f"Không thể bật voice UDP: {error}")
-            return
-        self._voice_client = voice_client
-        self.voice_btn.configure(
-            state="normal",
-            text="🔇 Tắt voice đồng đội"
-        )
-
-    def _show_voice_error(self, message):
-        try:
-            self.after(0, self.show_chat_error, message)
-        except TclError:
-            print(f"[!] Voice: {message}")
 
     def display_move(
         self, sender, move_uci, is_check, is_checkmate, is_stalemate,
@@ -1032,17 +859,6 @@ class BoardWindow(ctk.CTk):
     def _show_game_over(self, message):
         self._game_over = True
         self.call_btn.configure(state="disabled")
-        self._pending_call = None
-        if self._voice_connecting:
-            self._voice_cancel_for_call = True
-        if self._voice_client:
-            self._voice_client.stop()
-            self._voice_client = None
-        if self.mode == "2vs2":
-            self.voice_btn.configure(
-                state="disabled",
-                text="🎙 Voice đã kết thúc"
-            )
         if self._call_client or self._active_call_id:
             self._finish_call_window(
                 "Cuộc gọi đã kết thúc cùng ván đấu.",
@@ -1127,7 +943,7 @@ class BoardWindow(ctk.CTk):
         self._update_game_controls()
 
     def _update_game_controls(self):
-        is_my_turn = self._turn == self.team
+        is_my_turn = self._turn == self.color
         can_play = self._game_started and not self._game_over and is_my_turn
         can_claim = (
             self._game_started
@@ -1136,11 +952,7 @@ class BoardWindow(ctk.CTk):
         )
         self.draw_btn.configure(state="normal" if can_claim else "disabled")
         self.resign_btn.configure(state="normal" if can_claim else "disabled")
-        if self.mode == "2vs2" and not self.is_leader:
-            self.turn_label.configure(
-                text=f"{self._turn_status_text()} · Trưởng nhóm chốt nước đi"
-            )
-        elif can_play:
+        if can_play:
             self.turn_label.configure(
                 text=f"{self._turn_status_text()} · Lượt của bạn"
             )
@@ -1272,14 +1084,13 @@ class BoardWindow(ctk.CTk):
         if (
             not self._game_started
             or self._game_over
-            or self._turn != self.team
-            or (self.mode == "2vs2" and not self.is_leader)
+            or self._turn != self.color
         ):
             return
 
         if self.selected_square is None:
             piece_text = self.buttons[(row, col)].cget("text")
-            if piece_text and ((piece_text in "♙♖♘♗♕♔") == (self.team == "white")):
+            if piece_text and ((piece_text in "♙♖♘♗♕♔") == (self.color == "white")):
                 self.selected_square = (row, col)
                 self._refresh_square_colors()
         else:
@@ -1687,11 +1498,6 @@ class BoardWindow(ctk.CTk):
                 "Cuộc gọi đã kết thúc.",
                 notify_server=True
             )
-        if self._voice_connecting:
-            self.voice_btn.configure(state="disabled")
-        if self._voice_client:
-            self._voice_client.stop()
-            self._voice_client = None
         if self._audio_stream:
             try:
                 self._audio_stream.stop()

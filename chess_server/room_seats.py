@@ -1,5 +1,5 @@
-def create_room_seats(host_uid, capacity):
-    return [host_uid] + [None] * (capacity - 1)
+def create_room_seats(host_uid):
+    return [host_uid, None]
 
 
 def room_member_count(seats):

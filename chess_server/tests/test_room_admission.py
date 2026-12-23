@@ -14,8 +14,8 @@ class JoinTicketTests(unittest.TestCase):
     def setUp(self):
         self.claims = {
             "room": "room-1",
-            "mode": "2vs2",
-            "seat": 2,
+            "mode": "1vs1",
+            "seat": 1,
             "username": "player",
             "uid": "firebase-uid"
         }
@@ -36,7 +36,7 @@ class JoinTicketTests(unittest.TestCase):
         self.assertFalse(verify_join_ticket(
             "shared-secret",
             ticket,
-            **{**self.claims, "seat": 1},
+            **{**self.claims, "seat": 0},
             now=101
         ))
         self.assertFalse(verify_join_ticket(
@@ -64,16 +64,17 @@ class JoinTicketTests(unittest.TestCase):
 
 
 class StableRoomSeatTests(unittest.TestCase):
-    def test_removed_member_does_not_shift_remaining_seats(self):
-        seats = create_room_seats("host", 4)
-        seats[1] = "player-1"
-        seats[2] = "player-2"
-
-        self.assertTrue(remove_room_uid(seats, "player-1"))
-        self.assertEqual(seats, ["host", None, "player-2", None])
-        self.assertEqual(room_seat_for_uid(seats, "player-2"), 2)
+    def test_room_has_only_one_opponent_seat(self):
+        seats = create_room_seats("host")
+        self.assertEqual(seats, ["host", None])
+        self.assertEqual(room_member_count(seats), 1)
         self.assertEqual(first_open_room_seat(seats), 1)
+
+        seats[1] = "opponent"
         self.assertEqual(room_member_count(seats), 2)
+        self.assertIsNone(first_open_room_seat(seats))
+        self.assertTrue(remove_room_uid(seats, "host"))
+        self.assertEqual(room_seat_for_uid(seats, "opponent"), 1)
 
 
 if __name__ == "__main__":

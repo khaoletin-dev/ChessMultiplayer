@@ -22,6 +22,9 @@ Game Node and Master use the same local match-save token.
 
 ## Firebase match history
 
+New rooms support 1vs1 only. Historical 2vs2 match records remain available
+in the profile as read-only history; the application does not delete them.
+
 The Master Server uses Firebase Admin credentials to authenticate players and
 write match history to Cloud Firestore. Enable Firestore in the Firebase
 project and provide a service-account JSON file outside source control. The
@@ -54,6 +57,21 @@ profile can show a match's saved chat. Messages sent from the in-game chat,
 including Cloudinary attachment metadata, are saved to the same per-match chat
 subcollection for every participant.
 
+## Friends and private chat
+
+Players can search by username, send and accept friend requests, and remove
+friends from the lobby. Private messages, profile cards, and lobby calls are
+available only between friends who are currently online. Profile cards contain
+username, rank points, and aggregate match statistics; they do not include
+email addresses or individual match records. Removing a friend prevents new
+messages and calls while leaving existing conversation history intact.
+
+Friend relationships are stored in each user's `friends` UID list, pending
+requests in `friend_requests`, and private conversations in
+`direct_conversations/{hashed-pair}/messages`. Private chat reuses the lobby
+emoji, file upload, and voice-note controls. Attachments are shared as
+Cloudinary secure URLs; anyone who obtains a URL can open that file.
+
 ## Cloudinary uploads
 
 The client uploads media directly to Cloudinary using short-lived signed
@@ -80,17 +98,17 @@ voice notes share the same upload path. The in-game chat also has a file button;
 it uses the same signed-upload flow and sends the resulting attachment to the
 other players in the match.
 
-## In-game voice/video calls
+## Voice/video calls
 
-During a running game, choose **Gọi thoại / video**, select one player, and
-wait for them to accept. A 1vs1 room calls its opponent; in 2vs2, either team
-can invite any one player in the room. The call window shows the local and
-remote video tiles in a separate popup. Microphone and camera are off by
-default and have separate on/off controls in that popup. Camera video is sent
-as small JPEG frames over the Game Node's UDP media port; TCP is used only for
-call invitations and status. Install the client requirements to enable webcam
-capture (`opencv-python`) and allow UDP traffic to `GAME_UDP_PORT` on the Game
-Node.
+From the lobby, choose **Bạn bè**, then call an online friend; during a running
+1vs1 game, choose **Gọi thoại / video** to call the opponent. In both cases,
+the recipient must accept. The call window shows local and remote video tiles
+in a separate popup. Microphone and camera are off by default and have
+separate on/off controls. TCP carries invitations and status; audio and JPEG
+video frames are relayed through a Game Node's UDP media port. Master-to-Node
+call setup and cleanup messages are authenticated with the shared internal
+token. Install the client requirements to enable webcam capture
+(`opencv-python`) and allow UDP traffic to `GAME_UDP_PORT` on the Game Node.
 
 ## TCP/UDP message framing
 

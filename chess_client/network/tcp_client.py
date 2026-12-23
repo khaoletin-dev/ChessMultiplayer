@@ -77,6 +77,7 @@ class ChessTCPClient:
         self.on_lobby_chat_history = None
         self.on_match_chat_history = None
         self.on_shared_match_record = None
+        self.on_social_event = None
         self._request_callbacks = {}
         self._request_lock = threading.Lock()
 
@@ -187,6 +188,75 @@ class ChessTCPClient:
 
     def get_lobby_chat_history(self):
         self.send_message({"action": "get_lobby_chat_history"})
+
+    def get_social_state(self):
+        self.send_message({"action": "get_social_state"})
+
+    def search_users(self, query):
+        self.send_message({
+            "action": "search_users",
+            "query": query
+        })
+
+    def send_friend_request(self, recipient_uid):
+        self.send_message({
+            "action": "send_friend_request",
+            "recipient_uid": recipient_uid
+        })
+
+    def respond_to_friend_request(self, request_id, accept):
+        self.send_message({
+            "action": "respond_friend_request",
+            "request_id": request_id,
+            "accept": accept
+        })
+
+    def remove_friend(self, friend_uid):
+        self.send_message({
+            "action": "remove_friend",
+            "friend_uid": friend_uid
+        })
+
+    def get_direct_messages(self, peer_uid):
+        self.send_message({
+            "action": "get_direct_messages",
+            "peer_uid": peer_uid
+        })
+
+    def send_direct_message(self, recipient_uid, message, attachment=None):
+        payload = {
+            "action": "send_direct_message",
+            "recipient_uid": recipient_uid,
+            "message": message
+        }
+        if attachment:
+            payload["attachment"] = attachment
+        self.send_message(payload)
+
+    def share_profile(self, recipient_uid):
+        self.send_message({
+            "action": "share_profile",
+            "recipient_uid": recipient_uid
+        })
+
+    def start_lobby_call(self, recipient_uid):
+        self.send_message({
+            "action": "start_lobby_call",
+            "recipient_uid": recipient_uid
+        })
+
+    def respond_to_lobby_call(self, call_id, accepted):
+        self.send_message({
+            "action": "respond_lobby_call",
+            "call_id": call_id,
+            "accepted": accepted
+        })
+
+    def end_lobby_call(self, call_id):
+        self.send_message({
+            "action": "end_lobby_call",
+            "call_id": call_id
+        })
 
     def _resolve_request_callback(self, request_id, response):
         if not isinstance(request_id, str):
@@ -300,6 +370,22 @@ class ChessTCPClient:
                 elif message.get("action") == "shared_match_record":
                     if self.on_shared_match_record:
                         self.on_shared_match_record(message.get("record", {}))
+                elif message.get("action") in (
+                    "social_state",
+                    "user_search_results",
+                    "friend_action_result",
+                    "direct_message_history",
+                    "direct_message",
+                    "lobby_call_invite",
+                    "lobby_call_invite_sent",
+                    "lobby_call_rejected",
+                    "lobby_call_timeout",
+                    "lobby_call_cancelled",
+                    "lobby_call_started",
+                    "lobby_call_ended"
+                ):
+                    if self.on_social_event:
+                        self.on_social_event(message)
                 elif message.get("action") == "cloudinary_signature":
                     self._resolve_request_callback(
                         message.get("request_id"),

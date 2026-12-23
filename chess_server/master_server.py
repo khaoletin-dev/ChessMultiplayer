@@ -5,6 +5,7 @@ import time
 import os
 import hmac
 import hashlib
+import secrets
 import uuid
 from collections import defaultdict, deque
 
@@ -43,7 +44,17 @@ from database.user_db import (
     get_match_chat_messages,
     save_match_chat_message_for_players,
     save_game_record_for_players,
-    save_lobby_chat_message
+    save_lobby_chat_message,
+    search_users_by_username,
+    get_friend_profiles,
+    get_incoming_friend_requests,
+    get_user_relationship,
+    send_friend_request,
+    respond_to_friend_request,
+    remove_friend,
+    save_direct_message,
+    get_direct_messages,
+    get_public_profile_card
 )
 
 MASTER_TCP_PORT = int(os.getenv("MASTER_TCP_PORT", "8000"))
@@ -69,6 +80,9 @@ rooms_lock = threading.RLock()
 socket_send_lock = threading.Lock()
 cloudinary_signatures = defaultdict(deque)
 cloudinary_signatures_lock = threading.Lock()
+lobby_calls = {}
+lobby_call_by_uid = {}
+lobby_calls_lock = threading.RLock()
 
 
 def send_json_message(client_socket, message):
@@ -484,6 +498,9 @@ def listen_for_heartbeats():
                 or not isinstance(info.get("game_port"), int)
                 or isinstance(info.get("game_port"), bool)
                 or not 1 <= info["game_port"] <= 65535
+                or not isinstance(info.get("udp_port"), int)
+                or isinstance(info.get("udp_port"), bool)
+                or not 1 <= info["udp_port"] <= 65535
                 or not isinstance(info.get("active_rooms"), int)
                 or info["active_rooms"] < 0
             ):
@@ -494,6 +511,7 @@ def listen_for_heartbeats():
                 active_nodes[node_id] = {
                     "ip": addr[0],
                     "game_port": info['game_port'],
+                    "udp_port": info["udp_port"],
                     "active_rooms": info['active_rooms'],
                     "last_seen": time.time()
                 }
@@ -510,6 +528,27 @@ def check_dead_nodes():
             dead_nodes = [n_id for n_id, data in active_nodes.items() if current_time - data["last_seen"] > 15]
             for node in dead_nodes:
                 del active_nodes[node]
+        dead_node_ids = set(dead_nodes)
+        with lobby_calls_lock:
+            dead_call_ids = [
+                call_id
+                for call_id, call in lobby_calls.items()
+                if call.get("node")
+                and (
+                    f"{call['node']['ip']}:{call['node']['game_port']}"
+                    in dead_node_ids
+                )
+            ]
+        for call_id in dead_call_ids:
+            with lobby_calls_lock:
+                call = lobby_calls.get(call_id)
+                actor_uid = call["caller_uid"] if call else None
+            if actor_uid:
+                _end_lobby_call(
+                    call_id,
+                    actor_uid,
+                    "Kết nối tới Game Node đã bị gián đoạn."
+                )
         removed_rooms = False
         with rooms_lock:
             dead_node_addresses = {
@@ -534,6 +573,7 @@ def broadcast_online_users():
     with users_lock:
         online_list = [
             {
+                "uid": user_data["uid"],
                 "username": user_data["profile"]["username"],
                 "rank_points": user_data["profile"].get("rank_points", 1000)
             }
@@ -562,13 +602,11 @@ def get_waiting_rooms_for_user(uid):
                     room["host_uid"] == uid and not room["host_handed_off"]
                 ),
                 "can_join": (
-                    room_member_count(room["joined_uids"]) < (
-                        4 if room["mode"] == "2vs2" else 2
-                    )
+                    room_member_count(room["joined_uids"]) < 2
                     or uid in room["joined_uids"]
                 ),
                 "players": room_member_count(room["joined_uids"]),
-                "capacity": 4 if room["mode"] == "2vs2" else 2
+                "capacity": 2
             }
             for token, room in waiting_rooms.items()
         ]
@@ -592,13 +630,381 @@ def broadcast_waiting_rooms():
 
 def get_online_users():
     with users_lock:
-        return [
-            {
+        users_by_uid = {}
+        for user_data in authenticated_users.values():
+            users_by_uid[user_data["uid"]] = {
+                "uid": user_data["uid"],
                 "username": user_data["profile"]["username"],
                 "rank_points": user_data["profile"].get("rank_points", 1000)
             }
-            for user_data in authenticated_users.values()
+        return [
+            users_by_uid[uid]
+            for uid in sorted(users_by_uid)
         ]
+
+
+def _online_sockets_for_uid(uid):
+    with users_lock:
+        return [
+            client_socket
+            for client_socket, user_data in authenticated_users.items()
+            if user_data["uid"] == uid
+        ]
+
+
+def _send_to_user(uid, message):
+    for client_socket in _online_sockets_for_uid(uid):
+        try:
+            send_json_message(client_socket, message)
+        except OSError as exc:
+            print(f"[!] Không thể gửi sự kiện tới user {uid}: {exc}")
+
+
+def _direct_message_is_valid(message):
+    if not isinstance(message, dict):
+        return False
+    text = message.get("message", "")
+    return (
+        isinstance(text, str)
+        and len(text.strip()) <= 500
+        and (
+            bool(text.strip())
+            or isinstance(message.get("attachment"), dict)
+            or isinstance(message.get("profile_card"), dict)
+        )
+    )
+
+
+def _build_social_state(uid):
+    online_uids = {
+        user["uid"] for user in get_online_users()
+    }
+    friends = get_friend_profiles(uid)
+    for friend in friends:
+        friend["online"] = friend["uid"] in online_uids
+    requests = get_incoming_friend_requests(uid)
+    for request in requests:
+        request["online"] = request["uid"] in online_uids
+    return {
+        "friends": friends,
+        "incoming_requests": requests
+    }
+
+
+def _push_social_state(uid):
+    _send_to_user(uid, {
+        "action": "social_state",
+        **_build_social_state(uid)
+    })
+
+
+def _send_lobby_call_control(node, action, call_id, participants=None):
+    if not INTERNAL_SERVER_TOKEN:
+        raise RuntimeError(
+            "Master chưa cấu hình CHESS_INTERNAL_SERVER_TOKEN."
+        )
+    payload = {
+        "action": action,
+        "call_id": call_id
+    }
+    if participants is not None:
+        payload["participants"] = participants
+    timestamp = int(time.time())
+    payload_json = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":")
+    )
+    signature = hmac.new(
+        INTERNAL_SERVER_TOKEN.encode("utf-8"),
+        f"{timestamp}.{payload_json}".encode("utf-8"),
+        hashlib.sha256
+    ).hexdigest()
+    request = {
+        **payload,
+        "timestamp": timestamp,
+        "signature": signature
+    }
+    with socket.create_connection(
+        (node["ip"], node["game_port"]),
+        timeout=5
+    ) as node_socket:
+        node_socket.settimeout(5)
+        send_json_message(node_socket, request)
+        response, _buffered_data = receive_json_message(node_socket, b"")
+    if not isinstance(response, dict) or response.get("status") != "success":
+        message = (
+            response.get("message", "Game Node từ chối yêu cầu cuộc gọi.")
+            if isinstance(response, dict)
+            else "Game Node không trả lời yêu cầu cuộc gọi."
+        )
+        raise RuntimeError(message)
+
+
+def _select_lobby_call_node():
+    with nodes_lock:
+        nodes = [
+            node.copy()
+            for node in active_nodes.values()
+            if time.time() - node["last_seen"] <= 15
+        ]
+    if not nodes:
+        raise RuntimeError("Hiện không có Game Node khả dụng cho cuộc gọi.")
+    return min(nodes, key=lambda node: node["active_rooms"])
+
+
+def _clear_lobby_call(call_id):
+    call = lobby_calls.pop(call_id, None)
+    if not call:
+        return None
+    timer = call.get("timer")
+    if timer:
+        timer.cancel()
+    for uid in (call["caller_uid"], call["recipient_uid"]):
+        if lobby_call_by_uid.get(uid) == call_id:
+            lobby_call_by_uid.pop(uid, None)
+    return call
+
+
+def _expire_lobby_call(call_id):
+    with lobby_calls_lock:
+        call = lobby_calls.get(call_id)
+        if not call or call.get("state") != "pending":
+            return
+        _clear_lobby_call(call_id)
+    _send_to_user(call["caller_uid"], {
+        "action": "lobby_call_timeout",
+        "call_id": call_id
+    })
+    _send_to_user(call["recipient_uid"], {
+        "action": "lobby_call_cancelled",
+        "call_id": call_id
+    })
+
+
+def _start_lobby_call(caller_uid, caller_name, recipient_uid):
+    if get_user_relationship(caller_uid, recipient_uid) != "friends":
+        raise PermissionError("Chỉ có thể gọi cho bạn bè.")
+    if not _online_sockets_for_uid(recipient_uid):
+        raise ValueError("Bạn bè này hiện không online.")
+    recipient = next(
+        (
+            friend
+            for friend in get_friend_profiles(caller_uid)
+            if friend.get("uid") == recipient_uid
+        ),
+        None
+    )
+    if not recipient:
+        raise ValueError("Không tìm thấy hồ sơ bạn bè.")
+    call_id = uuid.uuid4().hex
+    with lobby_calls_lock:
+        if caller_uid in lobby_call_by_uid or recipient_uid in lobby_call_by_uid:
+            raise ValueError("Một trong hai người đang có cuộc gọi hoặc lời mời chờ xử lý.")
+        call = {
+            "caller_uid": caller_uid,
+            "caller_name": caller_name,
+            "recipient_uid": recipient_uid,
+            "recipient_name": recipient["username"],
+            "state": "pending",
+            "timer": None
+        }
+        lobby_calls[call_id] = call
+        lobby_call_by_uid[caller_uid] = call_id
+        lobby_call_by_uid[recipient_uid] = call_id
+        timer = threading.Timer(30, _expire_lobby_call, args=(call_id,))
+        timer.daemon = True
+        call["timer"] = timer
+        timer.start()
+    _send_to_user(recipient_uid, {
+        "action": "lobby_call_invite",
+        "call_id": call_id,
+        "caller_uid": caller_uid,
+        "caller_name": caller_name
+    })
+    _send_to_user(caller_uid, {
+        "action": "lobby_call_invite_sent",
+        "call_id": call_id,
+        "target_name": recipient["username"]
+    })
+    return call_id
+
+
+def _respond_to_lobby_call(call_id, recipient_uid, accepted):
+    with lobby_calls_lock:
+        call = lobby_calls.get(call_id)
+        if (
+            not call
+            or call.get("state") != "pending"
+            or call["recipient_uid"] != recipient_uid
+        ):
+            raise ValueError("Lời mời gọi không còn hợp lệ.")
+        if not accepted:
+            _clear_lobby_call(call_id)
+            caller_uid = call["caller_uid"]
+            recipient_name = call.get("recipient_name", "Người nhận")
+        else:
+            call["state"] = "starting"
+            timer = call.get("timer")
+            if timer:
+                timer.cancel()
+            caller_uid = call["caller_uid"]
+    if not accepted:
+        _send_to_user(caller_uid, {
+            "action": "lobby_call_rejected",
+            "call_id": call_id,
+            "target_name": recipient_name
+        })
+        return
+
+    if get_user_relationship(caller_uid, recipient_uid) != "friends":
+        with lobby_calls_lock:
+            _clear_lobby_call(call_id)
+        for uid in (caller_uid, recipient_uid):
+            _send_to_user(uid, {
+                "action": "lobby_call_cancelled",
+                "call_id": call_id
+            })
+        raise PermissionError("Chỉ có thể gọi cho bạn bè.")
+
+    if not _online_sockets_for_uid(caller_uid):
+        with lobby_calls_lock:
+            _clear_lobby_call(call_id)
+        _send_to_user(recipient_uid, {
+            "action": "lobby_call_cancelled",
+            "call_id": call_id
+        })
+        raise ValueError("Người gọi đã offline.")
+
+    try:
+        node = _select_lobby_call_node()
+        caller_token = secrets.token_urlsafe(24)
+        recipient_token = secrets.token_urlsafe(24)
+        participants = [
+            {
+                "uid": caller_uid,
+                "peer_uid": recipient_uid,
+                "token": caller_token
+            },
+            {
+                "uid": recipient_uid,
+                "peer_uid": caller_uid,
+                "token": recipient_token
+            }
+        ]
+        _send_lobby_call_control(
+            node,
+            "register_lobby_call",
+            call_id,
+            participants
+        )
+    except Exception:
+        with lobby_calls_lock:
+            _clear_lobby_call(call_id)
+        for uid in (caller_uid, recipient_uid):
+            _send_to_user(uid, {
+                "action": "lobby_call_cancelled",
+                "call_id": call_id
+            })
+        raise
+
+    with lobby_calls_lock:
+        current_call = lobby_calls.get(call_id)
+        if not current_call or current_call.get("state") != "starting":
+            try:
+                _send_lobby_call_control(node, "end_lobby_call", call_id)
+            except Exception as exc:
+                print(f"[!] Không thể dọn cuộc gọi vừa bị hủy: {exc}")
+            return
+        current_call.update({
+            "state": "active",
+            "node": node,
+            "tokens": {
+                caller_uid: caller_token,
+                recipient_uid: recipient_token
+            }
+        })
+        recipient_name = current_call.get("recipient_name", "Bạn bè")
+    _send_to_user(caller_uid, {
+        "action": "lobby_call_started",
+        "call_id": call_id,
+        "peer_name": recipient_name,
+        "game_ip": node["ip"],
+        "voice_port": node["udp_port"],
+        "voice_token": caller_token
+    })
+    _send_to_user(recipient_uid, {
+        "action": "lobby_call_started",
+        "call_id": call_id,
+        "peer_name": call.get("caller_name", "Bạn bè"),
+        "game_ip": node["ip"],
+        "voice_port": node["udp_port"],
+        "voice_token": recipient_token
+    })
+
+
+def _end_lobby_call(call_id, actor_uid, reason="Cuộc gọi đã kết thúc."):
+    with lobby_calls_lock:
+        call = lobby_calls.get(call_id)
+        if (
+            not call
+            or actor_uid not in (call["caller_uid"], call["recipient_uid"])
+        ):
+            return False
+        _clear_lobby_call(call_id)
+    node = call.get("node")
+    if node:
+        try:
+            _send_lobby_call_control(node, "end_lobby_call", call_id)
+        except Exception as exc:
+            print(f"[!] Không thể kết thúc relay cuộc gọi {call_id}: {exc}")
+    event = (
+        "lobby_call_ended"
+        if call.get("state") == "active"
+        else "lobby_call_cancelled"
+    )
+    for uid in (call["caller_uid"], call["recipient_uid"]):
+        _send_to_user(uid, {
+            "action": event,
+            "call_id": call_id,
+            "message": reason
+        })
+    return True
+
+
+def _end_lobby_calls_for_user(uid):
+    with lobby_calls_lock:
+        call_ids = [
+            call_id
+            for call_id, call in lobby_calls.items()
+            if uid in (call["caller_uid"], call["recipient_uid"])
+        ]
+    for call_id in call_ids:
+        _end_lobby_call(
+            call_id,
+            uid,
+            "Người chơi đã rời sảnh."
+        )
+
+
+def _end_lobby_call_between(first_uid, second_uid):
+    with lobby_calls_lock:
+        call_ids = [
+            call_id
+            for call_id, call in lobby_calls.items()
+            if {
+                call["caller_uid"],
+                call["recipient_uid"]
+            } == {first_uid, second_uid}
+        ]
+    for call_id in call_ids:
+        _end_lobby_call(
+            call_id,
+            first_uid,
+            "Quan hệ bạn bè đã thay đổi."
+        )
+
+
 # ==========================================
 # LUỒNG 2: XỬ LÝ CLIENT (TCP)
 # ==========================================
@@ -689,6 +1095,397 @@ def handle_client(client_socket, addr):
                 if action == "get_online_users":
                     response = {"action": "update_online_list", "users": get_online_users()}
                     send_json_message(client_socket, response)
+
+                elif action == "get_social_state":
+                    with users_lock:
+                        user_data = authenticated_users.get(client_socket)
+                    if not user_data:
+                        break
+                    try:
+                        send_json_message(client_socket, {
+                            "action": "social_state",
+                            **_build_social_state(user_data["uid"])
+                        })
+                    except Exception as exc:
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": f"Không thể tải danh sách bạn bè: {exc}"
+                        })
+
+                elif action == "search_users":
+                    query = request.get("query")
+                    if not isinstance(query, str) or not 2 <= len(query.strip()) <= 32:
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": "Tên tìm kiếm phải có từ 2 đến 32 ký tự."
+                        })
+                        continue
+                    with users_lock:
+                        user_data = authenticated_users.get(client_socket)
+                    if not user_data:
+                        break
+                    try:
+                        users = search_users_by_username(
+                            query.strip(),
+                            user_data["uid"]
+                        )
+                        online_uids = {
+                            online_user["uid"]
+                            for online_user in get_online_users()
+                        }
+                        for user in users:
+                            user["relationship"] = get_user_relationship(
+                                user_data["uid"],
+                                user["uid"]
+                            )
+                            user["online"] = user["uid"] in online_uids
+                        send_json_message(client_socket, {
+                            "action": "user_search_results",
+                            "query": query.strip(),
+                            "users": users
+                        })
+                    except Exception as exc:
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": f"Không thể tìm người chơi: {exc}"
+                        })
+
+                elif action == "send_friend_request":
+                    recipient_uid = request.get("recipient_uid")
+                    if (
+                        not isinstance(recipient_uid, str)
+                        or not recipient_uid
+                        or len(recipient_uid) > 256
+                    ):
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": "Tài khoản nhận lời mời không hợp lệ."
+                        })
+                        continue
+                    with users_lock:
+                        user_data = authenticated_users.get(client_socket)
+                    if not user_data:
+                        break
+                    try:
+                        result = send_friend_request(
+                            user_data["uid"],
+                            recipient_uid,
+                            time.strftime(
+                                "%Y-%m-%dT%H:%M:%SZ",
+                                time.gmtime()
+                            )
+                        )
+                        send_json_message(client_socket, {
+                            "action": "friend_action_result",
+                            "operation": "send_request",
+                            "result": result
+                        })
+                        _push_social_state(user_data["uid"])
+                        _push_social_state(recipient_uid)
+                    except (ValueError, PermissionError) as exc:
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": str(exc)
+                        })
+                    except Exception as exc:
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": f"Không thể gửi lời mời kết bạn: {exc}"
+                        })
+
+                elif action == "respond_friend_request":
+                    request_id = request.get("request_id")
+                    accepted = request.get("accept")
+                    if (
+                        not isinstance(request_id, str)
+                        or not request_id
+                        or len(request_id) > 64
+                        or not isinstance(accepted, bool)
+                    ):
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": "Phản hồi lời mời kết bạn không hợp lệ."
+                        })
+                        continue
+                    with users_lock:
+                        user_data = authenticated_users.get(client_socket)
+                    if not user_data:
+                        break
+                    try:
+                        sender_uid = respond_to_friend_request(
+                            request_id,
+                            user_data["uid"],
+                            accepted
+                        )
+                        send_json_message(client_socket, {
+                            "action": "friend_action_result",
+                            "operation": "respond_request",
+                            "accepted": accepted
+                        })
+                        _push_social_state(user_data["uid"])
+                        _push_social_state(sender_uid)
+                    except (ValueError, PermissionError) as exc:
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": str(exc)
+                        })
+                    except Exception as exc:
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": f"Không thể xử lý lời mời kết bạn: {exc}"
+                        })
+
+                elif action == "remove_friend":
+                    friend_uid = request.get("friend_uid")
+                    if (
+                        not isinstance(friend_uid, str)
+                        or not friend_uid
+                        or len(friend_uid) > 256
+                    ):
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": "Tài khoản bạn bè không hợp lệ."
+                        })
+                        continue
+                    with users_lock:
+                        user_data = authenticated_users.get(client_socket)
+                    if not user_data:
+                        break
+                    try:
+                        remove_friend(user_data["uid"], friend_uid)
+                        _end_lobby_call_between(
+                            user_data["uid"],
+                            friend_uid
+                        )
+                        send_json_message(client_socket, {
+                            "action": "friend_action_result",
+                            "operation": "remove_friend"
+                        })
+                        _push_social_state(user_data["uid"])
+                        _push_social_state(friend_uid)
+                    except (ValueError, PermissionError) as exc:
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": str(exc)
+                        })
+                    except Exception as exc:
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": f"Không thể hủy kết bạn: {exc}"
+                        })
+
+                elif action == "start_lobby_call":
+                    recipient_uid = request.get("recipient_uid")
+                    if (
+                        not isinstance(recipient_uid, str)
+                        or not recipient_uid
+                        or len(recipient_uid) > 256
+                    ):
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": "Tài khoản nhận cuộc gọi không hợp lệ."
+                        })
+                        continue
+                    with users_lock:
+                        user_data = authenticated_users.get(client_socket)
+                    if not user_data:
+                        break
+                    try:
+                        _start_lobby_call(
+                            user_data["uid"],
+                            user_data["profile"]["username"],
+                            recipient_uid
+                        )
+                    except (ValueError, PermissionError) as exc:
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": str(exc)
+                        })
+                    except Exception as exc:
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": f"Không thể bắt đầu cuộc gọi: {exc}"
+                        })
+
+                elif action == "respond_lobby_call":
+                    call_id = request.get("call_id")
+                    accepted = request.get("accepted")
+                    if (
+                        not isinstance(call_id, str)
+                        or not call_id
+                        or len(call_id) > 64
+                        or not isinstance(accepted, bool)
+                    ):
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": "Phản hồi cuộc gọi không hợp lệ."
+                        })
+                        continue
+                    with users_lock:
+                        user_data = authenticated_users.get(client_socket)
+                    if not user_data:
+                        break
+                    try:
+                        _respond_to_lobby_call(
+                            call_id,
+                            user_data["uid"],
+                            accepted
+                        )
+                    except (ValueError, PermissionError) as exc:
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": str(exc)
+                        })
+                    except Exception as exc:
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": f"Không thể xử lý lời mời gọi: {exc}"
+                        })
+
+                elif action == "end_lobby_call":
+                    call_id = request.get("call_id")
+                    if (
+                        not isinstance(call_id, str)
+                        or not call_id
+                        or len(call_id) > 64
+                    ):
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": "Cuộc gọi cần kết thúc không hợp lệ."
+                        })
+                        continue
+                    with users_lock:
+                        user_data = authenticated_users.get(client_socket)
+                    if not user_data:
+                        break
+                    if not _end_lobby_call(call_id, user_data["uid"]):
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": "Cuộc gọi không còn hoạt động."
+                        })
+
+                elif action == "get_direct_messages":
+                    peer_uid = request.get("peer_uid")
+                    if (
+                        not isinstance(peer_uid, str)
+                        or not peer_uid
+                        or len(peer_uid) > 256
+                    ):
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": "Tài khoản hội thoại không hợp lệ."
+                        })
+                        continue
+                    with users_lock:
+                        user_data = authenticated_users.get(client_socket)
+                    if not user_data:
+                        break
+                    try:
+                        messages = get_direct_messages(
+                            user_data["uid"],
+                            peer_uid
+                        )
+                        send_json_message(client_socket, {
+                            "action": "direct_message_history",
+                            "peer_uid": peer_uid,
+                            "messages": messages
+                        })
+                    except (ValueError, PermissionError) as exc:
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": str(exc)
+                        })
+                    except Exception as exc:
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": f"Không thể tải tin nhắn riêng: {exc}"
+                        })
+
+                elif action in ("send_direct_message", "share_profile"):
+                    recipient_uid = request.get("recipient_uid")
+                    text = request.get("message", "")
+                    attachment = request.get("attachment")
+                    if (
+                        not isinstance(recipient_uid, str)
+                        or not recipient_uid
+                        or len(recipient_uid) > 256
+                        or not isinstance(text, str)
+                        or len(text.strip()) > 500
+                    ):
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": "Tin nhắn riêng không hợp lệ."
+                        })
+                        continue
+                    with users_lock:
+                        user_data = authenticated_users.get(client_socket)
+                    if not user_data:
+                        break
+                    uid = user_data["uid"]
+                    try:
+                        if get_user_relationship(uid, recipient_uid) != "friends":
+                            raise PermissionError(
+                                "Chỉ có thể nhắn tin cho bạn bè."
+                            )
+                        if not _online_sockets_for_uid(recipient_uid):
+                            raise ValueError(
+                                "Bạn bè này đang offline; hiện không thể gửi tin nhắn."
+                            )
+                        validated_attachment = None
+                        if attachment is not None:
+                            validated_attachment = _validate_chat_attachment(
+                                uid,
+                                attachment
+                            )
+                        profile_card = None
+                        if action == "share_profile":
+                            profile_card = get_public_profile_card(uid)
+                            if not profile_card:
+                                raise ValueError("Không tìm thấy hồ sơ của bạn.")
+                        message = {
+                            "message_id": uuid.uuid4().hex,
+                            "sender_uid": uid,
+                            "sender": user_data["profile"]["username"],
+                            "recipient_uid": recipient_uid,
+                            "message": text.strip(),
+                            "created_at": time.strftime(
+                                "%Y-%m-%dT%H:%M:%SZ",
+                                time.gmtime()
+                            )
+                        }
+                        if validated_attachment:
+                            message["attachment"] = validated_attachment
+                        if profile_card:
+                            message["profile_card"] = profile_card
+                        if not _direct_message_is_valid(message):
+                            raise ValueError(
+                                "Tin nhắn cần có nội dung hoặc tệp đính kèm."
+                            )
+                        saved_message = save_direct_message(
+                            uid,
+                            recipient_uid,
+                            message
+                        )
+                        _send_to_user(uid, {
+                            "action": "direct_message",
+                            "peer_uid": recipient_uid,
+                            "message": saved_message
+                        })
+                        _send_to_user(recipient_uid, {
+                            "action": "direct_message",
+                            "peer_uid": uid,
+                            "message": saved_message
+                        })
+                    except (ValueError, PermissionError) as exc:
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": str(exc)
+                        })
+                    except Exception as exc:
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": f"Không thể gửi tin nhắn riêng: {exc}"
+                        })
 
                 elif action == "get_match_history":
                     with users_lock:
@@ -928,7 +1725,7 @@ def handle_client(client_socket, addr):
                 
                 elif action == "create_room":
                     mode = request.get("mode", "1vs1")
-                    if mode not in ("1vs1", "2vs2"):
+                    if mode != "1vs1":
                         send_json_message(client_socket, {"status": "error", "message": "Chế độ phòng không hợp lệ."})
                         continue
 
@@ -938,7 +1735,6 @@ def handle_client(client_socket, addr):
                         break
                     uid = user_data["uid"]
                     host_name = user_data["profile"]["username"]
-                    capacity = 4 if mode == "2vs2" else 2
                     if not INTERNAL_SERVER_TOKEN:
                         send_json_message(client_socket, {
                             "status": "error",
@@ -976,7 +1772,7 @@ def handle_client(client_socket, addr):
                             "mode": mode,
                             "node_ip": best_node["ip"],
                             "node_port": best_node["game_port"],
-                            "joined_uids": create_room_seats(uid, capacity),
+                            "joined_uids": create_room_seats(uid),
                             "host_handed_off": False
                         }
                     print(f"[*] {host_name} đã tạo phòng {match_token} ({mode}).")
@@ -1027,7 +1823,7 @@ def handle_client(client_socket, addr):
                         if not user_data:
                             room_data = None
                         elif room_data:
-                            capacity = 4 if room_data["mode"] == "2vs2" else 2
+                            capacity = 2
                             seat = room_seat_for_uid(
                                 room_data["joined_uids"],
                                 user_data["uid"]
@@ -1090,7 +1886,7 @@ def handle_client(client_socket, addr):
                             "node_port": room_data["node_port"],
                             "token": target_token,
                             "mode": room_data["mode"],
-                            "capacity": 4 if room_data["mode"] == "2vs2" else 2
+                            "capacity": 2
                         }
                         if host_socket:
                             host_response = dict(handoff_response)
@@ -1134,6 +1930,8 @@ def handle_client(client_socket, addr):
         if user_data:
             username = user_data["profile"]["username"]
             print(f"[-] {username} đã thoát khỏi Sảnh.")
+            if not _online_sockets_for_uid(user_data["uid"]):
+                _end_lobby_calls_for_user(user_data["uid"])
             with rooms_lock:
                 owned_tokens = [
                     token for token, room in waiting_rooms.items()
