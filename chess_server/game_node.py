@@ -1208,6 +1208,10 @@ def serve_udp_voice(udp_socket):
 # ==========================================
 def send_heartbeat():
     udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    print(
+        f"[*] Game Node gửi heartbeat tới Master UDP "
+        f"{MASTER_IP}:{MASTER_UDP_PORT}."
+    )
     while True:
         heartbeat_data = {
             "action": "heartbeat",
@@ -1216,8 +1220,8 @@ def send_heartbeat():
         }
         try:
             udp_socket.sendto(json.dumps(heartbeat_data).encode('utf-8'), (MASTER_IP, MASTER_UDP_PORT))
-        except:
-            pass
+        except OSError as exc:
+            print(f"[!] Không gửi được heartbeat tới Master: {exc}")
         time.sleep(5)
 
 # ==========================================

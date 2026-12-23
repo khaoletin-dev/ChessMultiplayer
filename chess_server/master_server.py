@@ -490,12 +490,15 @@ def listen_for_heartbeats():
                 continue
             node_id = f"{addr[0]}:{info['game_port']}"
             with nodes_lock:
+                is_new_node = node_id not in active_nodes
                 active_nodes[node_id] = {
                     "ip": addr[0],
                     "game_port": info['game_port'],
                     "active_rooms": info['active_rooms'],
                     "last_seen": time.time()
                 }
+            if is_new_node:
+                print(f"[*] Game Node đã đăng ký heartbeat: {node_id}")
         except (OSError, ValueError, KeyError, TypeError) as exc:
             print(f"[!] Bỏ qua gói UDP không hợp lệ từ {addr}: {exc}")
 

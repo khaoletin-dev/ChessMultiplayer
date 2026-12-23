@@ -47,7 +47,7 @@ def _receive_json_message(
 
 class ChessTCPClient:
     def __init__(self):
-        self.host = os.getenv("CHESS_SERVER_HOST", "127.0.0.1")
+        self.host = os.getenv("CHESS_SERVER_HOST", "192.168.1.30")
         self.port = int(os.getenv("CHESS_SERVER_PORT", "8000"))
         self.client_socket = None
         self.is_connected = False
