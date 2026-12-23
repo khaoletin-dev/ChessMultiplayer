@@ -21,6 +21,7 @@ MAX_VOICE_NOTE_SECONDS = 30
 class LobbyWindow(ctk.CTk):
     def __init__(self, username="Người chơi", on_logout=None, on_close=None):
         super().__init__()
+        self._window_destroyed = False
         self.username = username
         self.on_logout = on_logout
         self.on_close = on_close
@@ -376,9 +377,17 @@ class LobbyWindow(ctk.CTk):
         return frame
 
     def update_rooms_list(self, rooms_data):
-        self.after(0, self._draw_rooms_list, rooms_data)
+        if self._window_destroyed:
+            return
+        try:
+            self.after(0, self._draw_rooms_list, rooms_data)
+        except TclError:
+            if not self._window_destroyed:
+                raise
 
     def _draw_rooms_list(self, rooms_data):
+        if self._window_destroyed:
+            return
         for widget in self.rooms_list.winfo_children():
             widget.destroy()
         if not rooms_data:
@@ -1079,6 +1088,7 @@ class LobbyWindow(ctk.CTk):
         self.show_server_error(f"Tải tệp thất bại: {message}")
 
     def logout(self):
+        self._window_destroyed = True
         self._discard_voice_note_recording()
         if self.tcp_client:
             self.tcp_client.disconnect()
@@ -1087,6 +1097,7 @@ class LobbyWindow(ctk.CTk):
         self.destroy()
 
     def on_closing(self):
+        self._window_destroyed = True
         self._discard_voice_note_recording()
         if self.tcp_client:
             self.tcp_client.disconnect()
@@ -1094,6 +1105,10 @@ class LobbyWindow(ctk.CTk):
             self.on_close()
         self.destroy()
         self.quit()
+
+    def destroy(self):
+        self._window_destroyed = True
+        super().destroy()
 
     def _discard_voice_note_recording(self):
         self._voice_recording = False

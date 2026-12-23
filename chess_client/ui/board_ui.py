@@ -831,20 +831,16 @@ class BoardWindow(ctk.CTk):
         if not self._call_window or not self._call_window.winfo_exists():
             return
         try:
-            from PIL import Image
+            from PIL import Image, ImageTk
 
             image = Image.open(io.BytesIO(frame_data)).convert("RGB")
             image.thumbnail((280, 210))
-            ctk_image = ctk.CTkImage(
-                light_image=image,
-                dark_image=image,
-                size=image.size
-            )
             label = self.local_video_label if local else self.remote_video_label
-            label.configure(image=ctk_image, text="")
-            label.image = ctk_image
-            self._video_images["local" if local else "remote"] = ctk_image
-        except (ImportError, OSError, ValueError) as exc:
+            photo_image = ImageTk.PhotoImage(image, master=label)
+            label.image = photo_image
+            self._video_images["local" if local else "remote"] = photo_image
+            label.configure(image=photo_image, text="")
+        except (ImportError, OSError, ValueError, TclError) as exc:
             if isinstance(exc, ImportError):
                 self._show_call_error(
                     "Thiếu Pillow để hiển thị video. Cài đặt bằng lệnh: "
