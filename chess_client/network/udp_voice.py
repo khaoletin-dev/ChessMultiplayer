@@ -1,7 +1,8 @@
-import json
 import queue
 import socket
 import threading
+
+from network.udp_protocol import register_udp_client
 
 
 VOICE_PACKET_PREFIX = b"CV1"
@@ -34,23 +35,17 @@ class UDPVoiceClient:
         self._numpy = numpy
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._socket.settimeout(0.75)
-
-        registration = json.dumps({
-            "type": "register",
-            "token": self.token
-        }).encode("utf-8")
-        for _ in range(3):
-            self._socket.sendto(registration, (self.host, self.port))
-            try:
-                response, _ = self._socket.recvfrom(256)
-            except socket.timeout:
-                continue
-            if json.loads(response.decode("utf-8")).get("type") == "registered":
-                break
-        else:
+        try:
+            register_udp_client(
+                self._socket,
+                self.host,
+                self.port,
+                self.token
+            )
+        except Exception:
             self._socket.close()
             self._socket = None
-            raise ConnectionError("Không thể đăng ký voice UDP với Game Node.")
+            raise
 
         self._socket.settimeout(0.5)
         self._running = True
@@ -83,11 +78,11 @@ class UDPVoiceClient:
         udp_socket = self._socket
         if not self._running or not udp_socket:
             return
+        packet = VOICE_PACKET_PREFIX + indata.tobytes()
+        if len(packet) > MAX_PACKET_BYTES:
+            return
         try:
-            udp_socket.sendto(
-                VOICE_PACKET_PREFIX + indata.tobytes(),
-                (self.host, self.port)
-            )
+            udp_socket.sendto(packet, (self.host, self.port))
         except OSError as exc:
             if self._running:
                 self._report_error(f"Không thể gửi voice UDP: {exc}")

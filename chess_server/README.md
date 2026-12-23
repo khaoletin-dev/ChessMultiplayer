@@ -92,11 +92,30 @@ call invitations and status. Install the client requirements to enable webcam
 capture (`opencv-python`) and allow UDP traffic to `GAME_UDP_PORT` on the Game
 Node.
 
+## TCP/UDP message framing
+
+TCP behavior follows RFC 9293; UDP follows RFC 768 and the application guidance
+in RFC 8085. These transport RFCs do not define the game's message format.
+TCP carries UTF-8 JSON messages terminated by a newline (`\n`). The newline is
+the application framing delimiter; a message may arrive across multiple TCP
+reads, and one read may contain more than one message. Each JSON message is
+limited to 1 MiB on the client, Master, and Game Node. A connection is closed
+if a frame is malformed, exceeds the limit, or ends before its delimiter.
+
+UDP is used for node heartbeats, voice, and call audio/video. UDP datagrams are
+not guaranteed to arrive, arrive in order, or be delivered only once. The Game
+Node therefore bounds media datagrams to 1,200 bytes; video frames are split
+into numbered chunks, and incomplete frames expire rather than being treated
+as complete. A client considers media registration successful only after a
+valid acknowledgement from the configured Game Node.
+
 ## Server connection settings
 
 Set the same private `CHESS_INTERNAL_SERVER_TOKEN` on the Master Server and
 every Game Node. It is used to sign match-history submissions; do not put it in
-client configuration or commit it to source control.
+client configuration or commit it to source control. The Master also uses this
+shared secret to sign short-lived room handoff tickets; Game Nodes reject join
+requests whose ticket does not match the room, seat, user, and username.
 
 For a LAN deployment, set `MASTER_SERVER_HOST` in the Game Node launch
 configuration to the Master Server's reachable LAN IP (for example,

@@ -1,9 +1,10 @@
-import json
 import queue
 import socket
 import struct
 import threading
 import time
+
+from network.udp_protocol import register_udp_client
 
 
 CALL_AUDIO_PACKET_PREFIX = b"CV2"
@@ -45,6 +46,7 @@ class UDPCallClient:
         self._frame_chunks = {}
         self._frame_lock = threading.RLock()
         self._frame_id = 0
+        self._last_received_frame_id = None
         self._numpy = None
         self._sounddevice = None
         self._error_reported = False
@@ -58,22 +60,17 @@ class UDPCallClient:
         self._sounddevice = sounddevice
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._socket.settimeout(0.75)
-        registration = json.dumps({
-            "type": "register",
-            "token": self.token
-        }).encode("utf-8")
-        for _ in range(3):
-            self._socket.sendto(registration, (self.host, self.port))
-            try:
-                response, _ = self._socket.recvfrom(256)
-            except socket.timeout:
-                continue
-            if json.loads(response.decode("utf-8")).get("type") == "registered":
-                break
-        else:
+        try:
+            register_udp_client(
+                self._socket,
+                self.host,
+                self.port,
+                self.token
+            )
+        except Exception:
             self._socket.close()
             self._socket = None
-            raise ConnectionError("Không thể đăng ký cuộc gọi UDP với Game Node.")
+            raise
 
         self._socket.settimeout(0.25)
         self._running = True
@@ -303,9 +300,22 @@ class UDPCallClient:
                     for index in range(chunk_count)
                 )
                 self._frame_chunks.pop(frame_id, None)
-        if frame_data and len(frame_data) <= MAX_VIDEO_FRAME_BYTES:
+        if (
+            frame_data
+            and len(frame_data) <= MAX_VIDEO_FRAME_BYTES
+            and self._is_newer_frame(frame_id)
+        ):
             if self.on_remote_video:
                 self.on_remote_video(frame_data)
+
+    def _is_newer_frame(self, frame_id):
+        last_frame_id = self._last_received_frame_id
+        if last_frame_id is not None:
+            distance = (frame_id - last_frame_id) & 0xFFFFFFFF
+            if not 0 < distance < 0x80000000:
+                return False
+        self._last_received_frame_id = frame_id
+        return True
 
     def _discard_expired_frames(self, now=None):
         now = now or time.monotonic()

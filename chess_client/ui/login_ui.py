@@ -18,7 +18,18 @@ class LoginWindow(ctk.CTk):
         self.title("Chess Online")
         self.geometry("480x620")
         self.resizable(False, False)
-        self.configure(fg_color="#0B1220")
+        self.configure(fg_color="#080E1B")
+
+        self.card_shadow = ctk.CTkFrame(
+            self,
+            width=380,
+            height=500,
+            corner_radius=22,
+            fg_color="#050913",
+            border_width=1,
+            border_color="#0E192B"
+        )
+        self.card_shadow.place(relx=0.5, rely=0.5, x=0, y=9, anchor="center")
 
         self.card = ctk.CTkFrame(
             self,
@@ -27,17 +38,24 @@ class LoginWindow(ctk.CTk):
             corner_radius=22,
             fg_color="#111C2E",
             border_width=1,
-            border_color="#23334D"
+            border_color="#2A3F60"
         )
         self.card.place(relx=0.5, rely=0.5, anchor="center")
         self.card.pack_propagate(False)
 
+        ctk.CTkFrame(
+            self.card,
+            height=4,
+            corner_radius=2,
+            fg_color="#73A7FF"
+        ).pack(fill="x", padx=32, pady=(0, 5))
+
         ctk.CTkLabel(
             self.card,
             text="♞",
-            font=("Segoe UI Symbol", 48),
+            font=("Segoe UI Symbol", 46),
             text_color="#73A7FF"
-        ).pack(pady=(28, 0))
+        ).pack(pady=(18, 0))
         ctk.CTkLabel(
             self.card,
             text="CHESS ONLINE",
@@ -75,10 +93,12 @@ class LoginWindow(ctk.CTk):
         self.login_btn = ctk.CTkButton(
             self.card,
             width=300,
-            height=46,
-            corner_radius=10,
+            height=48,
+            corner_radius=12,
             text="Đăng nhập",
             font=("Roboto", 14, "bold"),
+            fg_color="#4F86E8",
+            hover_color="#6799F1",
             command=self.login_event
         )
         self.login_btn.pack(pady=(22, 10))

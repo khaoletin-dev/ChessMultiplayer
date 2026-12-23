@@ -4,7 +4,46 @@ import json
 import threading
 import uuid
 
-MAX_MESSAGE_BYTES = 512 * 1024
+MAX_MESSAGE_BYTES = 1024 * 1024
+
+
+def _encode_json_message(message):
+    payload = json.dumps(message).encode("utf-8")
+    if len(payload) > MAX_MESSAGE_BYTES:
+        raise ValueError("Gói tin gửi tới máy chủ vượt quá giới hạn cho phép.")
+    return payload + b"\n"
+
+
+def _receive_json_message(
+    connection,
+    buffered_data,
+    max_bytes=MAX_MESSAGE_BYTES
+):
+    while True:
+        newline_index = buffered_data.find(b"\n")
+        if newline_index >= 0:
+            if newline_index > max_bytes:
+                raise ValueError("Gói tin từ máy chủ vượt quá giới hạn cho phép.")
+            message_data = buffered_data[:newline_index]
+            buffered_data = buffered_data[newline_index + 1:]
+            if not message_data:
+                continue
+            message = json.loads(message_data.decode("utf-8"))
+            if not isinstance(message, dict):
+                raise ValueError("Máy chủ gửi dữ liệu không đúng định dạng.")
+            return message, buffered_data
+
+        if len(buffered_data) > max_bytes:
+            raise ValueError("Gói tin từ máy chủ vượt quá giới hạn cho phép.")
+        data = connection.recv(2048)
+        if not data:
+            if buffered_data:
+                raise ConnectionError(
+                    "Máy chủ đóng kết nối giữa một thông điệp TCP."
+                )
+            return None, buffered_data
+        buffered_data += data
+
 
 class ChessTCPClient:
     def __init__(self):
@@ -103,36 +142,28 @@ class ChessTCPClient:
         request_id = uuid.uuid4().hex
 
         def receive_response(connection, buffered):
-            while b"\n" not in buffered:
-                data = connection.recv(2048)
-                if not data:
-                    raise ConnectionError("Máy chủ đóng kết nối khi cấp chữ ký.")
-                buffered += data
-                if len(buffered) > MAX_MESSAGE_BYTES:
-                    raise ValueError("Phản hồi từ máy chủ vượt giới hạn.")
-            line, remainder = buffered.split(b"\n", 1)
-            response = json.loads(line.decode("utf-8"))
-            if not isinstance(response, dict):
-                raise ValueError("Máy chủ trả về dữ liệu không hợp lệ.")
+            response, remainder = _receive_json_message(connection, buffered)
+            if response is None:
+                raise ConnectionError("Máy chủ đóng kết nối khi cấp chữ ký.")
             return response, remainder
 
         with socket.create_connection((self.host, self.port), timeout=10) as connection:
             connection.settimeout(10)
-            connection.sendall(json.dumps({
+            connection.sendall(_encode_json_message({
                 "action": "login",
                 "token": self._auth_token
-            }).encode("utf-8") + b"\n")
+            }))
             login_response, buffered = receive_response(connection, b"")
             if login_response.get("status") != "success":
                 raise PermissionError(
                     login_response.get("message", "Không thể xác thực tài khoản.")
                 )
 
-            connection.sendall(json.dumps({
+            connection.sendall(_encode_json_message({
                 "action": "cloudinary_signature",
                 "resource_type": resource_type,
                 "request_id": request_id
-            }).encode("utf-8") + b"\n")
+            }))
             while True:
                 response, buffered = receive_response(connection, buffered)
                 if response.get("request_id") != request_id:
@@ -168,31 +199,21 @@ class ChessTCPClient:
         return True
 
     def send_message(self, message):
-        payload = json.dumps(message).encode('utf-8') + b'\n'
+        payload = _encode_json_message(message)
         with self._send_lock:
             if not self.is_connected or not self.client_socket:
                 raise ConnectionError("Chưa kết nối tới máy chủ.")
             self.client_socket.sendall(payload)
 
     def _receive_message(self):
-        while True:
-            while b'\n' not in self._receive_buffer:
-                if not self.client_socket:
-                    return None
-                data = self.client_socket.recv(2048)
-                if not data:
-                    return None
-                self._receive_buffer += data
-                if len(self._receive_buffer) > MAX_MESSAGE_BYTES:
-                    raise ValueError("Gói tin từ máy chủ vượt quá giới hạn cho phép.")
-
-            message_data, self._receive_buffer = self._receive_buffer.split(b'\n', 1)
-            if not message_data:
-                continue
-            message = json.loads(message_data.decode('utf-8'))
-            if not isinstance(message, dict):
-                raise ValueError("Máy chủ gửi dữ liệu không đúng định dạng.")
-            return message
+        connection = self.client_socket
+        if not connection:
+            return None
+        message, self._receive_buffer = _receive_json_message(
+            connection,
+            self._receive_buffer
+        )
+        return message
 
     def connect_and_login(self, id_token):
         """Mở Socket tới Master Server và ném Token lên để xác thực"""
@@ -297,7 +318,8 @@ class ChessTCPClient:
                     "call_invite_timeout",
                     "call_started",
                     "call_ended",
-                    "call_invite_cancelled"
+                    "call_invite_cancelled",
+                    "call_media_state"
                 ):
                     if self.on_call_event:
                         self.on_call_event(message)
@@ -312,10 +334,18 @@ class ChessTCPClient:
                     seat = message.get("seat", 0)
                     username = message.get("username", "")
                     uid = message.get("uid", "")
+                    join_ticket = message.get("join_ticket")
                     
                     print(f"[*] Nhận lệnh Handoff. Bắt đầu chuyển tới {node_ip}:{node_port}")
                     self.execute_handoff(
-                        node_ip, node_port, match_token, mode, seat, username, uid
+                        node_ip,
+                        node_port,
+                        match_token,
+                        mode,
+                        seat,
+                        username,
+                        uid,
+                        join_ticket
                     )
                     return
                 elif message.get("status") == "error":
@@ -389,7 +419,17 @@ class ChessTCPClient:
         self._listener_thread = listener
         listener.start()
 
-    def execute_handoff(self, node_ip, node_port, token, mode, seat, username, uid):
+    def execute_handoff(
+        self,
+        node_ip,
+        node_port,
+        token,
+        mode,
+        seat,
+        username,
+        uid,
+        join_ticket
+    ):
         with self._send_lock:
             master_socket = self.client_socket
             self.is_connected = False
@@ -413,7 +453,8 @@ class ChessTCPClient:
                 "mode": mode,
                 "seat": seat,
                 "username": username,
-                "uid": uid
+                "uid": uid,
+                "join_ticket": join_ticket
             }
             self.send_message(join_payload)
             

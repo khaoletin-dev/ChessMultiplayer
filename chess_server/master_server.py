@@ -10,8 +10,26 @@ from collections import defaultdict, deque
 
 if __package__:
     from .env_config import load_workspace_env
+    from .join_ticket import create_join_ticket
+    from .room_seats import (
+        create_room_seats,
+        first_open_room_seat,
+        remove_room_uid,
+        room_member_count,
+        room_seat_for_uid
+    )
+    from .tcp_protocol import encode_json_message, receive_json_message
 else:
     from env_config import load_workspace_env
+    from join_ticket import create_join_ticket
+    from room_seats import (
+        create_room_seats,
+        first_open_room_seat,
+        remove_room_uid,
+        room_member_count,
+        room_seat_for_uid
+    )
+    from tcp_protocol import encode_json_message, receive_json_message
 
 load_workspace_env()
 
@@ -36,7 +54,6 @@ CLOUDINARY_API_KEY = os.getenv("CLOUDINARY_API_KEY", "")
 CLOUDINARY_API_SECRET = os.getenv("CLOUDINARY_API_SECRET", "")
 CLOUDINARY_UPLOAD_PRESET = os.getenv("CLOUDINARY_UPLOAD_PRESET", "")
 MAX_CHAT_ATTACHMENT_BYTES = 25 * 1024 * 1024
-MAX_MESSAGE_BYTES = 1024 * 1024
 # ==========================================
 # BIẾN TOÀN CỤC LƯU TRỮ TRẠNG THÁI
 # ==========================================
@@ -55,24 +72,8 @@ cloudinary_signatures_lock = threading.Lock()
 
 
 def send_json_message(client_socket, message):
-    payload = json.dumps(message).encode('utf-8') + b'\n'
     with socket_send_lock:
-        client_socket.sendall(payload)
-
-
-def receive_json_message(client_socket, buffered_data):
-    while b'\n' not in buffered_data:
-        chunk = client_socket.recv(2048)
-        if not chunk:
-            return None, buffered_data
-        buffered_data += chunk
-        if len(buffered_data) > MAX_MESSAGE_BYTES:
-            raise ValueError("Gói tin từ client vượt quá giới hạn cho phép.")
-
-    message_data, buffered_data = buffered_data.split(b'\n', 1)
-    if not message_data:
-        return receive_json_message(client_socket, buffered_data)
-    return json.loads(message_data.decode('utf-8')), buffered_data
+        client_socket.sendall(encode_json_message(message))
 
 
 def validate_game_record(record):
@@ -472,8 +473,7 @@ def listen_for_heartbeats():
                             if uid == room["host_uid"]:
                                 del waiting_rooms[room_token]
                                 changed = True
-                            elif uid in room["joined_uids"]:
-                                room["joined_uids"].remove(uid)
+                            elif remove_room_uid(room["joined_uids"], uid):
                                 changed = True
                 if changed:
                     broadcast_waiting_rooms()
@@ -559,12 +559,12 @@ def get_waiting_rooms_for_user(uid):
                     room["host_uid"] == uid and not room["host_handed_off"]
                 ),
                 "can_join": (
-                    len(room["joined_uids"]) < (
+                    room_member_count(room["joined_uids"]) < (
                         4 if room["mode"] == "2vs2" else 2
                     )
                     or uid in room["joined_uids"]
                 ),
-                "players": len(room["joined_uids"]),
+                "players": room_member_count(room["joined_uids"]),
                 "capacity": 4 if room["mode"] == "2vs2" else 2
             }
             for token, room in waiting_rooms.items()
@@ -935,6 +935,16 @@ def handle_client(client_socket, addr):
                         break
                     uid = user_data["uid"]
                     host_name = user_data["profile"]["username"]
+                    capacity = 4 if mode == "2vs2" else 2
+                    if not INTERNAL_SERVER_TOKEN:
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": (
+                                "Chưa cấu hình CHESS_INTERNAL_SERVER_TOKEN "
+                                "để xác thực vé vào Game Node."
+                            )
+                        })
+                        continue
 
                     with rooms_lock:
                         if any(room["host_uid"] == uid for room in waiting_rooms.values()):
@@ -943,7 +953,6 @@ def handle_client(client_socket, addr):
                                 "message": "Bạn đã có phòng đang chờ. Hãy hủy phòng đó trước."
                             })
                             continue
-
                         with nodes_lock:
                             if not active_nodes:
                                 send_json_message(client_socket, {
@@ -964,7 +973,7 @@ def handle_client(client_socket, addr):
                             "mode": mode,
                             "node_ip": best_node["ip"],
                             "node_port": best_node["game_port"],
-                            "joined_uids": [uid],
+                            "joined_uids": create_room_seats(uid, capacity),
                             "host_handed_off": False
                         }
                     print(f"[*] {host_name} đã tạo phòng {match_token} ({mode}).")
@@ -997,6 +1006,15 @@ def handle_client(client_socket, addr):
                     print(f"[*] {user_data['profile']['username']} đã hủy phòng {token}.")
                     broadcast_waiting_rooms()
                 elif action == "join_room_request":
+                    if not INTERNAL_SERVER_TOKEN:
+                        send_json_message(client_socket, {
+                            "status": "error",
+                            "message": (
+                                "Chưa cấu hình CHESS_INTERNAL_SERVER_TOKEN "
+                                "để xác thực vé vào Game Node."
+                            )
+                        })
+                        continue
                     target_token = request.get("token")
                     with users_lock:
                         user_data = authenticated_users.get(client_socket)
@@ -1007,16 +1025,25 @@ def handle_client(client_socket, addr):
                             room_data = None
                         elif room_data:
                             capacity = 4 if room_data["mode"] == "2vs2" else 2
-                            is_rejoining = user_data["uid"] in room_data["joined_uids"]
+                            seat = room_seat_for_uid(
+                                room_data["joined_uids"],
+                                user_data["uid"]
+                            )
+                            is_rejoining = seat is not None
                             if is_rejoining:
-                                seat = room_data["joined_uids"].index(user_data["uid"])
                                 if seat == 0 and not room_data["host_handed_off"]:
                                     room_data = None
-                            elif len(room_data["joined_uids"]) >= capacity:
-                                room_data = None
                             else:
-                                seat = len(room_data["joined_uids"])
-                                room_data["joined_uids"].append(user_data["uid"])
+                                if room_member_count(room_data["joined_uids"]) >= capacity:
+                                    room_data = None
+                                else:
+                                    seat = first_open_room_seat(
+                                        room_data["joined_uids"]
+                                    )
+                                    if seat is None:
+                                        room_data = None
+                                    else:
+                                        room_data["joined_uids"][seat] = user_data["uid"]
 
                             if room_data and not room_data["host_handed_off"]:
                                 with users_lock:
@@ -1031,10 +1058,28 @@ def handle_client(client_socket, addr):
                                     room_data["host_handed_off"] = True
                                 else:
                                     if not is_rejoining:
-                                        room_data["joined_uids"].pop()
+                                        room_data["joined_uids"][seat] = None
                                     room_data = None
 
                     if room_data:
+                        host_ticket = None
+                        if host_socket:
+                            host_ticket = create_join_ticket(
+                                INTERNAL_SERVER_TOKEN,
+                                target_token,
+                                room_data["mode"],
+                                0,
+                                room_data["host"].strip(),
+                                room_data["host_uid"]
+                            )
+                        guest_ticket = create_join_ticket(
+                            INTERNAL_SERVER_TOKEN,
+                            target_token,
+                            room_data["mode"],
+                            seat,
+                            user_data["profile"]["username"].strip(),
+                            user_data["uid"]
+                        )
                         broadcast_waiting_rooms()
                         handoff_response = {
                             "action": "handoff",
@@ -1050,7 +1095,8 @@ def handle_client(client_socket, addr):
                                 "seat": 0,
                                 "username": room_data["host"],
                                 "uid": room_data["host_uid"],
-                                "is_host": True
+                                "is_host": True,
+                                "join_ticket": host_ticket
                             })
                             send_json_message(host_socket, host_response)
                         guest_response = dict(handoff_response)
@@ -1058,7 +1104,8 @@ def handle_client(client_socket, addr):
                             "seat": seat,
                             "username": user_data["profile"]["username"],
                             "uid": user_data["uid"],
-                            "is_host": False
+                            "is_host": False,
+                            "join_ticket": guest_ticket
                         })
                         send_json_message(client_socket, guest_response)
                         print(f"[*] Điều hướng người chơi tới phòng {target_token} (chỗ {seat + 1}).")

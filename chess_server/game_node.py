@@ -9,13 +9,18 @@ import hashlib
 import hmac
 import struct
 import uuid
+import weakref
 from datetime import datetime, timezone
 import chess
 
 if __package__:
     from .env_config import load_workspace_env
+    from .join_ticket import verify_join_ticket
+    from .tcp_protocol import encode_json_message, receive_json_message
 else:
     from env_config import load_workspace_env
+    from join_ticket import verify_join_ticket
+    from tcp_protocol import encode_json_message, receive_json_message
 
 load_workspace_env()
 
@@ -37,7 +42,6 @@ VIDEO_CHUNK_HEADER = struct.Struct("!IHH")
 MAX_VIDEO_CHUNKS = 60
 MAX_AUDIO_BYTES = 320044
 MAX_AUDIO_BASE64_LENGTH = ((MAX_AUDIO_BYTES + 2) // 3) * 4
-MAX_MESSAGE_BYTES = 512 * 1024
 CLOUDINARY_CLOUD_NAME = os.getenv("CLOUDINARY_CLOUD_NAME", "dyfmgr6vl")
 MAX_CHAT_ATTACHMENT_BYTES = 25 * 1024 * 1024
 
@@ -47,11 +51,19 @@ active_rooms_lock = threading.RLock()
 voice_clients = {}
 voice_addresses = {}
 voice_clients_lock = threading.Lock()
+client_send_locks = weakref.WeakKeyDictionary()
+client_send_locks_lock = threading.Lock()
 
 
 def send_json_message(client_socket, message):
-    payload = json.dumps(message).encode('utf-8') + b'\n'
-    client_socket.sendall(payload)
+    payload = encode_json_message(message)
+    with client_send_locks_lock:
+        send_lock = client_send_locks.get(client_socket)
+        if send_lock is None:
+            send_lock = threading.Lock()
+            client_send_locks[client_socket] = send_lock
+    with send_lock:
+        client_socket.sendall(payload)
 
 
 def notify_master_room_event(action, room_id, uid=None):
@@ -89,7 +101,7 @@ def send_game_record_to_master(record):
         "signature": signature,
         "record": record
     }
-    payload = json.dumps(request).encode("utf-8") + b"\n"
+    payload = encode_json_message(request)
 
     for attempt in range(3):
         try:
@@ -144,7 +156,7 @@ def save_match_chat_message_to_master(match_id, player_uids, message):
         "payload": payload,
         "signature": signature
     }
-    request_data = json.dumps(request).encode("utf-8") + b"\n"
+    request_data = encode_json_message(request)
 
     for attempt in range(3):
         try:
@@ -234,21 +246,6 @@ def _validate_game_attachment(uid, attachment):
         "format": file_format.lower(),
         "bytes": byte_count
     }
-
-
-def receive_json_message(client_socket, buffered_data):
-    while b'\n' not in buffered_data:
-        chunk = client_socket.recv(1024)
-        if not chunk:
-            return None, buffered_data
-        buffered_data += chunk
-        if len(buffered_data) > MAX_MESSAGE_BYTES:
-            raise ValueError("Gói tin từ client vượt quá giới hạn cho phép.")
-
-    message_data, buffered_data = buffered_data.split(b'\n', 1)
-    if not message_data:
-        return receive_json_message(client_socket, buffered_data)
-    return json.loads(message_data.decode('utf-8')), buffered_data
 
 
 # ==========================================
@@ -443,7 +440,8 @@ class GameRoom:
             "uid": uid,
             "team": "white" if seat < self.capacity // 2 else "black",
             "is_leader": self.mode != "2vs2" or seat in (0, 2),
-            "voice_token": voice_token
+            "voice_token": voice_token,
+            "camera_enabled": False
         }
         self.participants[seat] = {
             key: value
@@ -563,6 +561,8 @@ class GameRoom:
         self.active_calls[call_id] = (caller["seat"], responder["seat"])
         caller["active_call_id"] = call_id
         responder["active_call_id"] = call_id
+        caller["camera_enabled"] = False
+        responder["camera_enabled"] = False
         for player, peer in ((caller, responder), (responder, caller)):
             try:
                 send_json_message(player["socket"], {
@@ -575,6 +575,36 @@ class GameRoom:
                 })
             except OSError as exc:
                 print(f"[!] Không thể bắt đầu cuộc gọi cho người chơi: {exc}")
+        return None
+
+    def set_call_camera_state(self, client_socket, enabled):
+        player = self.get_player(client_socket)
+        if not player:
+            return {"status": "error", "message": "Bạn không thuộc phòng này."}
+        if not isinstance(enabled, bool):
+            return {"status": "error", "message": "Trạng thái camera không hợp lệ."}
+        call_id = player.get("active_call_id")
+        seats = self.active_calls.get(call_id)
+        if not seats or player["seat"] not in seats:
+            return {"status": "error", "message": "Bạn không ở trong cuộc gọi."}
+        peer_seat = next(seat for seat in seats if seat != player["seat"])
+        peer = self.players.get(peer_seat)
+        if not peer:
+            return {"status": "error", "message": "Người gọi cùng đã rời phòng."}
+        player["camera_enabled"] = enabled
+        try:
+            send_json_message(peer["socket"], {
+                "action": "call_media_state",
+                "call_id": call_id,
+                "seat": player["seat"],
+                "username": player["username"],
+                "camera_enabled": enabled
+            })
+        except OSError as exc:
+            return {
+                "status": "error",
+                "message": f"Không thể đồng bộ trạng thái camera: {exc}"
+            }
         return None
 
     def _clear_pending_call(self, call_id):
@@ -623,6 +653,7 @@ class GameRoom:
             if not player:
                 continue
             player["active_call_id"] = None
+            player["camera_enabled"] = False
             if notify_caller:
                 try:
                     send_json_message(player["socket"], {
@@ -716,10 +747,17 @@ class GameRoom:
             return {"status": "error", "message": "Cú pháp nước đi bị lỗi!"}
 
     def claim_draw(self, client_socket):
-        if not self.get_player(client_socket):
+        player = self.get_player(client_socket)
+        if not player:
             return {"status": "error", "message": "Bạn không thuộc phòng này."}
         if self.status != "playing":
             return {"status": "error", "message": "Không có ván cờ đang diễn ra."}
+        current_team = "white" if self.board.turn else "black"
+        if player["team"] != current_team:
+            return {
+                "status": "invalid",
+                "message": "Chỉ bên đang tới lượt mới có thể tuyên bố hòa."
+            }
         if not self.board.can_claim_draw():
             return {"status": "invalid", "message": "Chưa đủ điều kiện tuyên bố hòa."}
 
@@ -811,6 +849,7 @@ def handle_client(client_socket, addr):
             or not request["username"].strip()
             or not isinstance(request.get("uid"), str)
             or not request["uid"]
+            or not isinstance(request.get("join_ticket"), dict)
         ):
             send_json_message(client_socket, {
                 "status": "error",
@@ -823,6 +862,20 @@ def handle_client(client_socket, addr):
         seat = request["seat"]
         username = request["username"].strip()
         uid = request["uid"]
+        if not verify_join_ticket(
+            INTERNAL_SERVER_TOKEN,
+            request["join_ticket"],
+            token,
+            mode,
+            seat,
+            username,
+            uid
+        ):
+            send_json_message(client_socket, {
+                "status": "error",
+                "message": "Vé tham gia phòng không hợp lệ hoặc đã hết hạn."
+            })
+            return
         voice_token = secrets.token_urlsafe(24)
 
         with active_rooms_lock:
@@ -832,15 +885,17 @@ def handle_client(client_socket, addr):
                 active_rooms[token] = current_room
 
             with current_room.lock:
-                available_seat = next(
-                    (
-                        seat_index for seat_index in range(current_room.capacity)
-                        if seat_index not in current_room.players
-                    ),
-                    None
-                )
-                if available_seat is not None:
-                    seat = available_seat
+                if any(
+                    player["uid"] == uid
+                    for player in current_room.players.values()
+                ):
+                    send_json_message(client_socket, {
+                        "status": "error",
+                        "message": "Tài khoản này đã có kết nối trong phòng."
+                    })
+                    if not current_room.players:
+                        active_rooms.pop(token, None)
+                    return
                 if current_room.mode != mode or not current_room.can_add_player(seat):
                     send_json_message(client_socket, {
                         "status": "error",
@@ -937,6 +992,14 @@ def handle_client(client_socket, addr):
                         client_socket,
                         "Người chơi đã kết thúc cuộc gọi."
                     )
+            elif game_msg.get("type") == "call_media_state":
+                with current_room.lock:
+                    error_res = current_room.set_call_camera_state(
+                        client_socket,
+                        game_msg.get("camera_enabled")
+                    )
+                if error_res:
+                    send_json_message(client_socket, error_res)
             elif game_msg.get("type") == "audio":
                 player = current_room.get_player(client_socket)
                 audio_data = game_msg.get("audio", "")
@@ -1041,6 +1104,10 @@ def handle_voice_datagram(udp_socket, data, addr):
             audio_data = data[len(prefix):]
             if not audio_data or len(audio_data) % 2:
                 return
+        elif prefix == VOICE_PACKET_PREFIX:
+            audio_data = data[len(prefix):]
+            if not audio_data or len(audio_data) % 2:
+                return
         elif prefix == CALL_VIDEO_PACKET_PREFIX:
             header_end = len(prefix) + VIDEO_CHUNK_HEADER.size
             if len(data) <= header_end:
@@ -1101,10 +1168,14 @@ def handle_voice_datagram(udp_socket, data, addr):
     except (UnicodeDecodeError, json.JSONDecodeError):
         return
 
-    if not isinstance(message, dict) or message.get("type") != "register":
+    if (
+        len(data) > 256
+        or not isinstance(message, dict)
+        or message.get("type") != "register"
+    ):
         return
     token = message.get("token")
-    if not isinstance(token, str):
+    if not isinstance(token, str) or not token or len(token) > 128:
         return
 
     with voice_clients_lock:

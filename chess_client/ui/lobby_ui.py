@@ -40,7 +40,7 @@ class LobbyWindow(ctk.CTk):
         self.title("Chess Online · Sảnh chờ")
         self.geometry("1180x740")
         self.minsize(1000, 640)
-        self.configure(fg_color="#0B1220")
+        self.configure(fg_color="#080E1B")
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
@@ -49,10 +49,16 @@ class LobbyWindow(ctk.CTk):
             self,
             width=230,
             corner_radius=0,
-            fg_color="#111C2E"
+            fg_color="#0D1728"
         )
         self.sidebar.grid(row=0, column=0, sticky="nsew")
         self.sidebar.grid_propagate(False)
+        ctk.CTkFrame(
+            self.sidebar,
+            height=3,
+            corner_radius=0,
+            fg_color="#73A7FF"
+        ).pack(fill="x")
         ctk.CTkLabel(
             self.sidebar,
             text="♞  CHESS",
@@ -96,7 +102,9 @@ class LobbyWindow(ctk.CTk):
         self.profile_card = ctk.CTkFrame(
             self.sidebar,
             fg_color="#17243A",
-            corner_radius=12
+            corner_radius=14,
+            border_width=1,
+            border_color="#2A3F60"
         )
         self.profile_card.pack(side="bottom", fill="x", padx=14, pady=(8, 14))
         ctk.CTkLabel(
@@ -138,12 +146,26 @@ class LobbyWindow(ctk.CTk):
         self.content.grid_rowconfigure(1, weight=3)
         self.content.grid_rowconfigure(2, weight=2)
 
+        self.header_shadow = ctk.CTkFrame(
+            self.content,
+            width=1,
+            height=1,
+            fg_color="#060B14",
+            corner_radius=18
+        )
+        self.header_shadow.grid(
+            row=0,
+            column=0,
+            sticky="nsew",
+            padx=(3, 0),
+            pady=(5, 14)
+        )
         self.header = ctk.CTkFrame(
             self.content,
             fg_color="#111C2E",
-            corner_radius=16,
+            corner_radius=18,
             border_width=1,
-            border_color="#23334D"
+            border_color="#2A3F60"
         )
         self.header.grid(row=0, column=0, sticky="ew", pady=(0, 18))
         ctk.CTkLabel(
@@ -168,9 +190,9 @@ class LobbyWindow(ctk.CTk):
         self.rooms_panel = ctk.CTkFrame(
             self.columns,
             fg_color="#111C2E",
-            corner_radius=16,
+            corner_radius=18,
             border_width=1,
-            border_color="#23334D"
+            border_color="#2A3F60"
         )
         self.rooms_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
         self.rooms_panel.grid_rowconfigure(1, weight=1)
@@ -192,9 +214,9 @@ class LobbyWindow(ctk.CTk):
             self.columns,
             width=250,
             fg_color="#111C2E",
-            corner_radius=16,
+            corner_radius=18,
             border_width=1,
-            border_color="#23334D"
+            border_color="#2A3F60"
         )
         self.online_frame.grid(row=0, column=1, sticky="nsew")
         self.online_frame.grid_propagate(False)
@@ -216,9 +238,9 @@ class LobbyWindow(ctk.CTk):
         self.chat_panel = ctk.CTkFrame(
             self.content,
             fg_color="#111C2E",
-            corner_radius=16,
+            corner_radius=18,
             border_width=1,
-            border_color="#23334D"
+            border_color="#2A3F60"
         )
         self.chat_panel.grid(row=2, column=0, sticky="nsew")
         self.chat_panel.grid_rowconfigure(1, weight=1)
@@ -232,8 +254,8 @@ class LobbyWindow(ctk.CTk):
         self.lobby_chat_display = ctk.CTkScrollableFrame(
             self.chat_panel,
             height=115,
-            fg_color="#0E1929",
-            corner_radius=10
+            fg_color="#0B1525",
+            corner_radius=12
         )
         self.lobby_chat_display.grid(
             row=1, column=0, sticky="nsew", padx=12, pady=(0, 7)
@@ -311,7 +333,13 @@ class LobbyWindow(ctk.CTk):
         ).pack(expand=True, pady=28)
 
     def add_online_user(self, username):
-        frame = ctk.CTkFrame(self.online_list, fg_color="#17243A", corner_radius=8)
+        frame = ctk.CTkFrame(
+            self.online_list,
+            fg_color="#17243A",
+            corner_radius=10,
+            border_width=1,
+            border_color="#263957"
+        )
         frame.pack(fill="x", pady=4, padx=4)
         ctk.CTkLabel(
             frame,
@@ -321,7 +349,13 @@ class LobbyWindow(ctk.CTk):
         ).pack(side="left", padx=10, pady=9)
 
     def add_room_item(self, room_id, mode, host, players, capacity):
-        frame = ctk.CTkFrame(self.rooms_list, fg_color="#17243A", corner_radius=10)
+        frame = ctk.CTkFrame(
+            self.rooms_list,
+            fg_color="#17243A",
+            corner_radius=12,
+            border_width=1,
+            border_color="#263957"
+        )
         frame.pack(fill="x", pady=5, padx=4)
         info = ctk.CTkFrame(frame, fg_color="transparent")
         info.pack(side="left", fill="x", expand=True, padx=13, pady=11)

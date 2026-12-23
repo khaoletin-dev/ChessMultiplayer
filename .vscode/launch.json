@@ -22,7 +22,7 @@
       "cwd": "${workspaceFolder}\\chess_server",
       "console": "integratedTerminal",
       "envFile": "${workspaceFolder}\\.env",
-      "env": {"MASTER_SERVER_HOST": "127.0.0.1"}
+      "env": {"MASTER_SERVER_HOST": "172.16.0.236"}
     },
     {
       "name": "Chess: Client",
@@ -32,7 +32,7 @@
       "cwd": "${workspaceFolder}\\chess_client",
       "console": "integratedTerminal",
       "env": {
-        "CHESS_SERVER_HOST": "127.0.0.1"
+        "CHESS_SERVER_HOST": "172.16.0.236"
       }
     }
   ],

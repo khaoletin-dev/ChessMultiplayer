@@ -36,7 +36,7 @@ class BoardWindow(ctk.CTk):
             min(1120, screen_width - 40),
             min(740, screen_height - 60)
         )
-        self.configure(fg_color="#0B1220")
+        self.configure(fg_color="#080E1B")
         
         self.room_token = room_token
         self.tcp_client = tcp_client
@@ -53,6 +53,7 @@ class BoardWindow(ctk.CTk):
         self._turn = self.player_info.get("turn", "white")
         self._voice_client = None
         self._voice_connecting = False
+        self._voice_cancel_for_call = False
         self._closing = False
         self._returning_to_lobby = False
         self._file_upload_in_progress = False
@@ -60,6 +61,8 @@ class BoardWindow(ctk.CTk):
         self._call_client = None
         self._call_window = None
         self._call_peer_name = None
+        self._active_call_id = None
+        self._pending_call = None
         self._video_images = {}
         self._video_frame_queue = queue.Queue(maxsize=6)
         self._microphone_enabled = False
@@ -88,14 +91,28 @@ class BoardWindow(ctk.CTk):
         self.board_container.pack(side="left", padx=30, pady=30, fill="both", expand=True)
         self.board_container.grid_rowconfigure(0, weight=1)
         self.board_container.grid_columnconfigure(1, weight=1)
+        self.board_shadow = ctk.CTkFrame(
+            self.board_container,
+            width=self.board_size,
+            height=self.board_size,
+            fg_color="#050913",
+            corner_radius=18
+        )
+        self.board_shadow.grid(
+            row=0,
+            column=1,
+            sticky="nsew",
+            padx=(10, 0),
+            pady=10
+        )
         self.board_frame = ctk.CTkFrame(
             self.board_container,
             width=self.board_size,
             height=self.board_size,
             fg_color="#111C2E",
-            corner_radius=16,
-            border_width=1,
-            border_color="#23334D"
+            corner_radius=18,
+            border_width=2,
+            border_color="#2A3F60"
         )
         self.board_frame.grid(row=0, column=1, sticky="nsew", padx=(4, 0), pady=4)
         self.board_frame.grid_propagate(False)
@@ -117,7 +134,7 @@ class BoardWindow(ctk.CTk):
             corner_radius=16,
             fg_color="#111C2E",
             border_width=1,
-            border_color="#23334D"
+            border_color="#2A3F60"
         )
         self.panel_frame.pack(side="right", padx=(0, 30), pady=30, fill="y")
         self.panel_frame.pack_propagate(False)
@@ -342,7 +359,17 @@ class BoardWindow(ctk.CTk):
             self.legend_label.configure(text="Chờ đủ người chơi để bắt đầu")
         if self.mode == "2vs2":
             if self._game_started:
-                self.voice_btn.configure(state="normal")
+                can_use_team_voice = not self._game_over and not (
+                    self._call_client or self._pending_call
+                )
+                self.voice_btn.configure(
+                    state="normal" if can_use_team_voice else "disabled",
+                    text=(
+                        "🎙 Bật voice đồng đội"
+                        if can_use_team_voice
+                        else "🎙 Voice đội tắt trong cuộc gọi"
+                    )
+                )
             else:
                 self.voice_btn.configure(state="disabled")
                 if self._voice_client:
@@ -356,7 +383,11 @@ class BoardWindow(ctk.CTk):
         self._update_game_controls()
 
     def toggle_team_voice(self):
-        if self._voice_connecting:
+        if (
+            self._voice_connecting
+            or self._call_client
+            or self._pending_call
+        ):
             return
         if self._voice_client:
             self._voice_client.stop()
@@ -503,19 +534,52 @@ class BoardWindow(ctk.CTk):
         elif action == "call_started":
             self._pending_invite_id = None
             peer = message.get("peer", {})
-            self._start_call(peer)
+            self._start_call(peer, message.get("call_id"))
         elif action == "call_ended":
             self._finish_call_window(
                 message.get("message", "Cuộc gọi đã kết thúc."),
                 notify_server=False
             )
+        elif action == "call_media_state":
+            if message.get("call_id") != self._active_call_id:
+                return
+            if message.get("camera_enabled"):
+                if not self._video_images.get("remote"):
+                    self.remote_video_label.configure(
+                        image=None,
+                        text=f"{message.get('username', self._call_peer_name)} · camera đang bật"
+                    )
+                    self.remote_video_label.image = None
+            else:
+                self.remote_video_label.configure(
+                    image=None,
+                    text=f"{message.get('username', self._call_peer_name)} · camera đang tắt"
+                )
+                self.remote_video_label.image = None
+                self._video_images.pop("remote", None)
 
     def _handle_game_server_error(self, message):
         if self._pending_invite_id == "requesting":
             self._pending_invite_id = None
         self.show_chat_error(message)
 
-    def _start_call(self, peer):
+    def _start_call(self, peer, call_id):
+        if self._closing or self._game_over:
+            if self.tcp_client and self.tcp_client.is_connected:
+                self.tcp_client.send_message({"type": "call_end"})
+            return
+        if self._voice_connecting:
+            self._pending_call = (peer, call_id)
+            self._voice_cancel_for_call = True
+            if self.mode == "2vs2":
+                self.voice_btn.configure(
+                    state="disabled",
+                    text="Đang chuyển sang cuộc gọi..."
+                )
+            return
+        self._start_call_media(peer, call_id)
+
+    def _start_call_media(self, peer, call_id):
         voice_token = self.player_info.get("voice_token")
         voice_host = self.player_info.get("node_ip")
         voice_port = self.player_info.get("voice_port")
@@ -528,8 +592,12 @@ class BoardWindow(ctk.CTk):
         if self._voice_client:
             self._voice_client.stop()
             self._voice_client = None
-            if self.mode == "2vs2":
-                self.voice_btn.configure(text="🎙 Bật voice đồng đội")
+        if self.mode == "2vs2":
+            self.voice_btn.configure(
+                state="disabled",
+                text="🎙 Voice đội tắt trong cuộc gọi"
+            )
+        self._active_call_id = call_id
         self._call_peer_name = peer.get("username", "Người chơi")
         self._show_call_window()
         call_client = UDPCallClient(
@@ -563,16 +631,22 @@ class BoardWindow(ctk.CTk):
             call_client.stop()
 
     def _finish_call_start(self, call_client, error):
-        if error or self._closing or self._call_client is not call_client:
+        if (
+            error
+            or self._closing
+            or self._game_over
+            or self._call_client is not call_client
+        ):
             call_client.stop()
             if self._call_client is call_client:
                 self._call_client = None
-            if error and not self._closing:
+            if (error or self._game_over) and not self._closing:
                 self._finish_call_window(
                     "Không thể kết nối cuộc gọi.",
-                    notify_server=True
+                    notify_server=not self._game_over
                 )
-                self.show_chat_error(f"Không thể bắt đầu cuộc gọi UDP: {error}")
+                if error:
+                    self.show_chat_error(f"Không thể bắt đầu cuộc gọi UDP: {error}")
             return
         self.call_status_label.configure(
             text=f"Đang gọi {self._call_peer_name} · mic và camera đang tắt"
@@ -703,6 +777,13 @@ class BoardWindow(ctk.CTk):
             self.local_video_label.configure(image=None, text="Bạn · camera đang tắt")
             self.local_video_label.image = None
             self._video_images.pop("local", None)
+        try:
+            self.tcp_client.send_message({
+                "type": "call_media_state",
+                "camera_enabled": enabled
+            })
+        except (ConnectionError, OSError) as exc:
+            self.show_chat_error(str(exc))
         self._update_call_status()
 
     def _update_call_status(self):
@@ -797,9 +878,21 @@ class BoardWindow(ctk.CTk):
                 self.local_video_label.image = None
                 self._video_images.pop("local", None)
                 self._update_call_status()
+            if self._active_call_id and self.tcp_client and self.tcp_client.is_connected:
+                try:
+                    self.tcp_client.send_message({
+                        "type": "call_media_state",
+                        "camera_enabled": False
+                    })
+                except (ConnectionError, OSError) as exc:
+                    print(f"[!] Không thể đồng bộ trạng thái camera: {exc}")
         self.show_chat_error(message)
 
     def _finish_call_window(self, message, notify_server):
+        if self._pending_call:
+            self._pending_call = None
+            if self._voice_connecting:
+                self._voice_cancel_for_call = True
         if notify_server and self.tcp_client and self.tcp_client.is_connected:
             try:
                 self.tcp_client.send_message({"type": "call_end"})
@@ -823,6 +916,12 @@ class BoardWindow(ctk.CTk):
             window.destroy()
         self.chat_status_label.configure(text=message)
         self._pending_invite_id = None
+        self._active_call_id = None
+        if self.mode == "2vs2" and not self._voice_connecting:
+            self.voice_btn.configure(
+                state="normal" if self._game_started and not self._game_over else "disabled",
+                text="🎙 Bật voice đồng đội"
+            )
 
     def _start_voice_worker(self, voice_client):
         try:
@@ -841,13 +940,19 @@ class BoardWindow(ctk.CTk):
 
     def _finish_voice_start(self, voice_client, error):
         self._voice_connecting = False
-        if self._closing or error:
+        pending_call = self._pending_call
+        cancel_for_call = self._voice_cancel_for_call
+        self._voice_cancel_for_call = False
+        if self._closing or self._game_over or error or cancel_for_call:
             voice_client.stop()
             self.voice_btn.configure(
                 state="normal" if self._game_started and not self._game_over else "disabled",
                 text="🎙 Bật voice đồng đội"
             )
-            if error and not self._closing:
+            if pending_call and not self._closing and not self._game_over:
+                self._pending_call = None
+                self._start_call_media(*pending_call)
+            elif error and not self._closing and not self._game_over:
                 self.show_chat_error(f"Không thể bật voice UDP: {error}")
             return
         self._voice_client = voice_client
@@ -910,7 +1015,18 @@ class BoardWindow(ctk.CTk):
     def _show_game_over(self, message):
         self._game_over = True
         self.call_btn.configure(state="disabled")
-        if self._call_client:
+        self._pending_call = None
+        if self._voice_connecting:
+            self._voice_cancel_for_call = True
+        if self._voice_client:
+            self._voice_client.stop()
+            self._voice_client = None
+        if self.mode == "2vs2":
+            self.voice_btn.configure(
+                state="disabled",
+                text="🎙 Voice đã kết thúc"
+            )
+        if self._call_client or self._active_call_id:
             self._finish_call_window(
                 "Cuộc gọi đã kết thúc cùng ván đấu.",
                 notify_server=True
@@ -996,7 +1112,11 @@ class BoardWindow(ctk.CTk):
     def _update_game_controls(self):
         is_my_turn = self._turn == self.team
         can_play = self._game_started and not self._game_over and is_my_turn
-        can_claim = self._game_started and not self._game_over
+        can_claim = (
+            self._game_started
+            and not self._game_over
+            and is_my_turn
+        )
         self.draw_btn.configure(state="normal" if can_claim else "disabled")
         self.resign_btn.configure(state="normal" if can_claim else "disabled")
         if self.mode == "2vs2" and not self.is_leader:
@@ -1060,35 +1180,35 @@ class BoardWindow(ctk.CTk):
                 self.buttons[(row, col)] = btn
 
     def _base_square_color(self, row, col):
-        return "#F0DDBB" if (row + col) % 2 == 0 else "#547A65"
+        return "#E8E2D4" if (row + col) % 2 == 0 else "#456B63"
 
     def _square_hover_color(self, row, col):
-        return "#F9EACF" if (row + col) % 2 == 0 else "#689276"
+        return "#F6EFDF" if (row + col) % 2 == 0 else "#598477"
 
     def _piece_color(self, piece, row, col):
         if not piece:
             return self._base_square_color(row, col)
         is_white_piece = piece in "♙♖♘♗♕♔"
-        return "#FFFDF5" if is_white_piece else "#111820"
+        return "#FFFDF5" if is_white_piece else "#17212A"
 
     def _refresh_square_colors(self):
         last_move_squares = set(self.last_move or ())
         for (row, col), button in self.buttons.items():
             color = self._base_square_color(row, col)
-            border_color = "#23334D"
+            border_color = "#30445C"
             border_width = 1
             if (row, col) in last_move_squares:
-                color = "#D6ED87" if (row + col) % 2 == 0 else "#A8D76D"
-                border_color = "#FFF2B3"
+                color = "#B8E9D7" if (row + col) % 2 == 0 else "#82C9B0"
+                border_color = "#E5FFF3"
                 border_width = 2
             if self.selected_square == (row, col):
-                color = "#FFD166"
-                border_color = "#FFF8E7"
+                color = "#78B7FF"
+                border_color = "#EAF4FF"
                 border_width = 3
             piece = button.cget("text")
             button.configure(
                 fg_color=color,
-                hover_color="#FFE08A" if self.selected_square == (row, col)
+                hover_color="#9CCBFF" if self.selected_square == (row, col)
                 else self._square_hover_color(row, col),
                 border_color=border_color,
                 border_width=border_width,
